@@ -1,7 +1,7 @@
 import { ChangeDetectionStrategy, Component, inject, signal } from '@angular/core';
 import { FormBuilder, ReactiveFormsModule, Validators } from '@angular/forms';
 import { CommonModule } from '@angular/common';
-import { RouterModule } from '@angular/router';
+import { ActivatedRoute, RouterModule } from '@angular/router';
 import { MatFormFieldModule } from '@angular/material/form-field';
 import { MatInputModule } from '@angular/material/input';
 import { MatButtonModule, MatIconButton } from '@angular/material/button';
@@ -44,11 +44,17 @@ export class LoginComponent {
   readonly isLoading = this.authService.isLoading;
   readonly authError = this.authService.authError;
 
+  /** Arrivée ici après un 401 (jeton expiré ou périmé) : on l'explique jusqu'à la nouvelle tentative. */
+  readonly sessionExpiree = signal(
+    inject(ActivatedRoute).snapshot.queryParamMap.get('reason') === 'session_expiree',
+  );
+
   togglePasswordVisibility(): void {
     this.showPassword.update(v => !v);
   }
 
   onSubmit(): void {
+    this.sessionExpiree.set(false);
     if (this.loginForm.invalid) {
       this.loginForm.markAllAsTouched();
       return;

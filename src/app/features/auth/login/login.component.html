@@ -19,10 +19,7 @@
         <!-- Card Élégante avec élévation multicouche -->
         <div
           class="bg-white p-4 p-sm-5 rounded-4 border shadow-card"
-          style="
-            border-color: #e5e7eb !important;
-            box-shadow: var(--foncier-shadow-card);
-          "
+          style="border-color: #e5e7eb !important; box-shadow: var(--foncier-shadow-card)"
         >
           <!-- Bascule fluide Tabs / Switch dynamique "Connexion" / "Créer un compte" -->
           <div
@@ -53,6 +50,17 @@
               Saisissez vos identifiants pour accéder à votre espace de gestion foncière.
             </p>
           </div>
+
+          <!-- Session expirée : redirection automatique après un 401 -->
+          @if (sessionExpiree() && !authError()) {
+            <div
+              class="alert alert-warning d-flex align-items-center gap-2 p-3 rounded-3 mb-4 border-start border-4 border-warning shadow-xs"
+              role="status"
+            >
+              <mat-icon class="text-warning shrink-0">schedule</mat-icon>
+              <div class="small fw-semibold">Votre session a expiré : reconnectez-vous.</div>
+            </div>
+          }
 
           <!-- Alerte d'erreur dynamique -->
           @if (authError()) {
@@ -176,10 +184,7 @@
             class="text-muted small mb-0 d-flex align-items-center justify-content-center gap-1.5"
             style="font-size: 12px"
           >
-            <mat-icon class="text-success" style="font-size: 16px; width: 16px; height: 16px"
-              >verified_user</mat-icon
             >
-            <span>Connexion sécurisée SSL 256-bit • Système Cadastral Mali 2026</span>
           </p>
         </div>
       </div>
