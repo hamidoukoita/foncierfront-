@@ -1,6 +1,7 @@
 import type { DescriptionMaison, PropositionProjet } from './projet-echange.models';
 
-export type StatutProgramme = 'PUBLIE' | 'BROUILLON' | 'ARCHIVE';
+/** Publication du programme : un programme créé reste en brouillon jusqu'à ce que la société le publie. */
+export type StatutProgramme = 'PUBLIE' | 'BROUILLON';
 
 export interface Programme {
   id: number;
@@ -10,6 +11,7 @@ export interface Programme {
   latitude?: number | null;
   longitude?: number | null;
   statut: StatutProgramme;
+  datePublication?: string | null;
   lotsTotal: number;
   lotsDisponibles: number;
   titreFoncierRef: string;

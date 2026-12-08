@@ -55,13 +55,14 @@
     <aside class="left-panel">
       <div class="panel-block workflow-card import-card">
         <div class="panel-title-row">
-          <div><span class="eyebrow">RACCOURCI</span><h2>Plan SVG existant</h2></div><span class="step-badge">SVG</span>
+          <div><span class="eyebrow">1 · DÉMARRER</span><h2>Ajouter des lots</h2></div>
         </div>
-        <p class="helper strong-helper">Vous avez déjà le plan en SVG ? Importez-le : lots, numéros et formes sont créés d’un coup.</p>
         <button class="primary-action full" type="button" (click)="openImport()" [disabled]="isSaving()">⬆ Importer un plan SVG</button>
+        <p class="helper strong-helper">Le plus rapide : tous les lots, numéros et formes sont créés d’un coup.</p>
+        <button class="secondary-action full" type="button" (click)="openCreateLotModal()">＋ Créer un lot à la main</button>
         @if (backgroundMarkup()) {
           <div class="bg-controls">
-            <label class="bg-opacity">Opacité du fond
+            <label class="bg-opacity">Opacité du fond importé
               <input type="range" min="0.1" max="1" step="0.05" [value]="backgroundOpacity()" (input)="onBackgroundOpacity($event)" />
             </label>
             <button class="secondary-action full" type="button" (click)="removeBackground()">Retirer le fond importé</button>
@@ -69,45 +70,73 @@
         }
       </div>
 
-      <div class="panel-block workflow-card">
-        <div class="panel-title-row">
-          <div><span class="eyebrow">ÉTAPE 1</span><h2>Créer un lot</h2></div><span class="step-badge active">01</span>
+      @if (lotsAPositionner().length) {
+        <div class="panel-block workflow-card">
+          <div class="panel-title-row">
+            <div><span class="eyebrow">2 · PLACER</span><h2>Lots sans forme</h2></div><span class="count-badge">{{ lotsAPositionner().length }}</span>
+          </div>
+          <div class="queue-toolbar">
+            <span>Glissez un lot sur le plan</span>
+            <button type="button" (click)="autoPlaceRemainingLots()" [disabled]="isSaving()">Tout placer</button>
+          </div>
+          <div class="queue-list">
+            @for (lot of lotsAPositionner(); track lot.id) {
+              <button
+                type="button"
+                class="queue-item"
+                draggable="true"
+                [class.active]="selectedLot()?.id === lot.id"
+                (dragstart)="onLotDragStart($event, lot)"
+                (dragend)="onLotDragEnd()"
+                (click)="startPlaceLot(lot)">
+                <div><strong>{{ lot.numeroLot }}</strong><span>{{ lot.superficie | number:'1.0-0' }} m² · Îlot {{ lot.numeroIlot || '—' }}</span></div>
+                <span class="queue-action">Glisser ⇢</span>
+              </button>
+            }
+          </div>
+          <button class="secondary-action full" type="button" (click)="placeSelectedLotAsRectangle()" [disabled]="!selectedLot() || isSaving()">▭ Poser le lot sélectionné en rectangle</button>
         </div>
-        <button class="primary-action full" type="button" (click)="openCreateLotModal()">＋ Créer un lot</button>
-        <p class="helper">Le lot est enregistré dans la base puis posé automatiquement sur le plan.</p>
+      }
+
+      <div class="panel-block quick-help">
+        <div class="panel-title-row"><div><span class="eyebrow">{{ lotsAPositionner().length ? '3' : '2' }} · AJUSTER</span><h2>Comment faire</h2></div></div>
+        <ul>
+          <li><b>Déplacer un lot</b> : glissez-le.</li>
+          <li><b>Plusieurs lots</b> : Maj + clic, ou Maj + glisser sur le fond pour les encadrer. Le bouton « Îlot » de la barre flottante prend tout l’îlot.</li>
+          <li><b>Changer la forme</b> : glissez un rond blanc. Double-clic sur un bord pour ajouter un coin.</li>
+          <li><b>Se déplacer dans le plan</b> : glissez le fond ; molette pour zoomer.</li>
+          <li><b>Erreur ?</b> Ctrl+Z ou « ↶ Annuler ».</li>
+        </ul>
       </div>
 
-      <div class="panel-block workflow-card">
+      <div class="panel-block check-card" [class.ok]="!problemesPlan().length">
         <div class="panel-title-row">
-          <div><span class="eyebrow">ÉTAPE 2</span><h2>Lots à positionner</h2></div><span class="count-badge">{{ lotsAPositionner().length }}</span>
+          <div><span class="eyebrow">AVANT DE PUBLIER</span><h2>Vérification du plan</h2></div>
+          <span class="count-badge" [class.ok]="!problemesPlan().length">{{ problemesPlan().length || '✓' }}</span>
         </div>
-        <div class="queue-toolbar">
-          <span>Glissez un lot sur le plan</span>
-          <button type="button" (click)="autoPlaceRemainingLots()" [disabled]="!lotsAPositionner().length || isSaving()">Placer automatiquement</button>
-        </div>
-        <button class="secondary-action full" type="button" (click)="placeSelectedLotAsRectangle()" [disabled]="!selectedLot() || isSaving()">▭ Rectangle direct sur le plan</button>
-        <div class="queue-list">
-          @for (lot of lotsAPositionner(); track lot.id) {
-            <button
-              type="button"
-              class="queue-item"
-              draggable="true"
-              [class.active]="selectedLot()?.id === lot.id"
-              (dragstart)="onLotDragStart($event, lot)"
-              (dragend)="onLotDragEnd()"
-              (click)="startPlaceLot(lot)">
-              <div><strong>{{ lot.numeroLot }}</strong><span>{{ lot.superficie | number:'1.0-0' }} m² · Îlot {{ lot.numeroIlot || '—' }}</span></div>
-              <span class="queue-action">Glisser ⇢</span>
+        @if (!problemesPlan().length) {
+          <p class="helper strong-helper">Aucun problème : pas de chevauchement, surfaces et prix cohérents, tous les lots sont placés.</p>
+        } @else {
+          <p class="helper strong-helper">{{ resumeProblemes() }}. Cliquez pour sélectionner le lot concerné.</p>
+          <ul class="check-list">
+            @for (p of problemesVisibles(); track $index) {
+              <li><button type="button" (click)="montrerProbleme(p)" [attr.data-type]="p.type">{{ p.message }}</button></li>
+            }
+          </ul>
+          @if (problemesPlan().length > 6) {
+            <button type="button" class="check-more" (click)="afficherTousProblemes.set(!afficherTousProblemes())">
+              {{ afficherTousProblemes() ? 'Réduire' : 'Voir les ' + problemesPlan().length + ' points' }}
             </button>
-          } @empty {
-            <div class="empty-mini">Tous les lots sont déjà positionnés.</div>
           }
-        </div>
+        }
       </div>
 
+      <details class="advanced-tools">
+        <summary><span>Outils avancés</span><small>Formes, rotation, rangées, routes, calques</small></summary>
+        <div class="advanced-body">
       <div class="panel-block workflow-card">
         <div class="panel-title-row">
-          <div><span class="eyebrow">ÉTAPE 3</span><h2>Gabarits prêts à l’emploi</h2></div><span class="step-badge">03</span>
+          <div><span class="eyebrow">FORMES</span><h2>Gabarits prêts à l’emploi</h2></div>
         </div>
         <div class="shape-intro">
           <div class="shape-intro-icon">✦</div>
@@ -137,9 +166,8 @@
           }
         </div>
       </div>
-
       <div class="panel-block workflow-card">
-        <div class="panel-title-row"><div><span class="eyebrow">ÉTAPE 4</span><h2>Modifier la forme</h2></div><span class="step-badge">04</span></div>
+        <div class="panel-title-row"><div><span class="eyebrow">CONTOUR</span><h2>Modifier la forme</h2></div></div>
         <div class="tool-grid-2">
           <button class="tool-button" type="button" (click)="startFreeDrawSelectedLot()" [disabled]="!selectedLot()">✎ <span>Contour libre</span></button>
           <button class="tool-button" type="button" (click)="scaleSelectedLot(0.9)" [disabled]="!selectedLotPositioned()">− <span>Réduire</span></button>
@@ -156,11 +184,10 @@
           <button type="button" [class.active]="snapToGrid()" (click)="toggleSnap()">{{ snapToGrid() ? '✓ Accroche grille' : '○ Accroche libre' }}</button>
           <button type="button" [class.active]="showGrid()" (click)="toggleGrid()">{{ showGrid() ? '⌗ Grille visible' : '⌗ Grille masquée' }}</button>
         </div>
-        <div class="edit-hint"><strong>Manipulation vectorielle</strong><span>Glisser la forme = déplacer. Glisser une poignée = modifier le contour. Double-clic sur un bord = ajouter un sommet. Double-clic sur un sommet = le supprimer.</span></div>
+        <div class="edit-hint"><strong>Modifier un lot à la souris</strong><span>Glisser le lot = le déplacer. Glisser un rond blanc = déplacer ce coin. Double-clic sur un bord = ajouter un coin ; sur un coin = le supprimer. Flèches du clavier = ajustement fin.</span></div>
       </div>
-
       <div class="panel-block workflow-card">
-        <div class="panel-title-row"><div><span class="eyebrow">ÉTAPE 5</span><h2>Voirie</h2></div><span class="step-badge">05</span></div>
+        <div class="panel-title-row"><div><span class="eyebrow">ROUTES</span><h2>Voirie</h2></div></div>
         <div class="quick-tools">
           <button class="tool-button" [class.active]="activeTool() === 'ADD_ROAD'" type="button" (click)="setTool('ADD_ROAD')"><span>━</span><span>Tracer une route</span></button>
         </div>
@@ -169,7 +196,6 @@
           <button class="smart-road-button" type="button" (click)="generateSmartRoads()" [disabled]="isSaving() || positionedLotsCount() < 2">⚙ Générer entre les lots</button>
         </div>
       </div>
-
       <div class="panel-block">
         <div class="panel-title-row"><div><span class="eyebrow">CALQUES</span><h2>Affichage</h2></div></div>
         @if (backgroundMarkup()) {
@@ -178,6 +204,8 @@
         <label class="layer-row"><span>Lots</span><input type="checkbox" [checked]="layerLots()" (change)="toggleLayer('lots')" /></label>
         <label class="layer-row"><span>Routes</span><input type="checkbox" [checked]="layerRoads()" (change)="toggleLayer('roads')" /></label>
       </div>
+        </div>
+      </details>
     </aside>
 
     <main class="canvas-card">
@@ -196,13 +224,17 @@
           @if (toolHint()) { <span class="tool-hint">{{ toolHint() }}</span> }
         </div>
         <div class="canvas-info">
+          <div class="viewport-controls" aria-label="Historique">
+            <button type="button" title="Annuler (Ctrl+Z)" (click)="undo()" [disabled]="!canUndo()">↶ Annuler</button>
+            <button type="button" title="Rétablir (Ctrl+Y)" (click)="redo()" [disabled]="!canRedo()">↷</button>
+          </div>
           <div class="viewport-controls" aria-label="Navigation du plan">
             <button type="button" title="Zoom arrière" (click)="zoomOut()">−</button>
             <span class="zoom-value">{{ (zoom() * 100) | number:'1.0-0' }}%</span>
             <button type="button" title="Zoom avant" (click)="zoomIn()">＋</button>
             <button type="button" title="Réinitialiser la vue" (click)="resetView()">100%</button>
             <button type="button" title="Cadrer les lots" (click)="fitToLots()">Cadrer</button>
-            <button type="button" [class.active]="isPanMode()" title="Déplacer le plan" (click)="setPanMode()">✋</button>
+            <button type="button" [class.active]="isPanMode()" title="Mode navigation : tout glisser déplace la vue" (click)="setPanMode()">✋</button>
           </div>
           <span class="plan-version">{{ planMasse()?.version || 'Nouveau plan' }}</span>
           <span class="drop-badge" [class.active]="activeTool() === 'PLACE_PRESET'">⇩ Déposer ici</span>
@@ -221,7 +253,9 @@
           (pointerdown)="onCanvasPointerDown($event)"
           (pointermove)="onCanvasPointerMove($event)"
           (pointerup)="onCanvasPointerUp($event)"
-          (pointerleave)="onCanvasPointerUp($event)"
+          (pointercancel)="onCanvasPointerUp($event)"
+          (lostpointercapture)="onCanvasPointerUp($event)"
+          (contextmenu)="$event.preventDefault()"
           (wheel)="onCanvasWheel($event)"
           (dblclick)="onCanvasDoubleClick($event)"
           (dragover)="onCanvasDragOver($event)"
@@ -232,7 +266,7 @@
             </pattern>
             <filter id="softShadow" x="-30%" y="-30%" width="160%" height="160%"><feDropShadow dx="0" dy="4" stdDeviation="4" flood-opacity=".12" /></filter>
           </defs>
-          <rect width="1200" height="720" fill="#f8f7f2" />
+          <rect class="canvas-bg" width="1200" height="720" fill="#f8f7f2" />
           <rect width="1200" height="720" fill="url(#grid)" [attr.display]="showGrid() ? 'block' : 'none'" />
           @if (layerBackground() && backgroundMarkup()) {
             <g class="imported-bg" style="pointer-events:none" [attr.opacity]="backgroundOpacity()" [innerHTML]="safeBackground()"></g>
@@ -252,7 +286,7 @@
 
           <g>
             @for (element of visibleGreenElements(); track element.id) {
-              <polygon *ngIf="element.geometry.type === 'POLYGON'" [attr.points]="getElementPath(element)" [attr.fill]="elementFill(element.type)" [attr.stroke]="elementStroke(element.type)" class="plan-element" [class.selected]="selectedElement()?.id === element.id" (pointerdown)="startElementBodyDrag($event, element)" (click)="selectElement(element, $event)" (dblclick)="addElementVertexAtEdge($event, element)"></polygon>
+              <polygon *ngIf="element.geometry.type === 'POLYGON'" [attr.points]="getElementPath(element)" [attr.fill]="isImportedElement(element) ? 'transparent' : elementFill(element.type)" [attr.stroke]="isImportedElement(element) ? (selectedElement()?.id === element.id ? elementStroke(element.type) : 'none') : elementStroke(element.type)" class="plan-element" [class.selected]="selectedElement()?.id === element.id" (pointerdown)="startElementBodyDrag($event, element)" (click)="selectElement(element, $event)" (dblclick)="addElementVertexAtEdge($event, element)"></polygon>
             }
           </g>
 
@@ -273,15 +307,24 @@
           </g>
 
           <g *ngIf="layerLots()">
-            @for (lot of lots(); track lot.id) {
-              @if (lot.geometry.length >= 3) {
-                <g filter="url(#softShadow)">
-                  <polygon [attr.points]="pointsToSvg(lot.geometry)" [attr.fill]="getLotFillColor(lot)" [attr.stroke]="getLotStrokeColor(lot)" [attr.stroke-width]="selectedLot()?.id === lot.id ? 4 : 2" class="lot-shape" [class.selected]="selectedLot()?.id === lot.id" (click)="selectLot(lot, $event)" (pointerdown)="startLotBodyDrag($event, lot)" (dblclick)="addLotVertexAtEdge($event, lot)"></polygon>
-                  <text [attr.x]="getLotCenter(lot).x" [attr.y]="getLotCenter(lot).y" text-anchor="middle" class="lot-label" (click)="selectLot(lot, $event)">{{ lot.numeroLot.replace('Lot N° ', 'L ') }}</text>
-                </g>
-              }
+            @for (r of renderedLots(); track r.lot.id) {
+              <polygon
+                [attr.points]="r.points"
+                [attr.fill]="r.fill"
+                vector-effect="non-scaling-stroke"
+                class="lot-shape"
+                [class.selected]="selectedLotId() === r.lot.id"
+                [class.in-selection]="selectedIds().has(r.lot.id)"
+                (click)="selectLot(r.lot, $event)"
+                (pointerdown)="startLotBodyDrag($event, r.lot)"
+                (dblclick)="addLotVertexAtEdge($event, r.lot)"></polygon>
+              <text [attr.x]="r.center.x" [attr.y]="r.center.y" text-anchor="middle" dominant-baseline="central" class="lot-label">{{ r.label }}</text>
             }
           </g>
+
+          @if (marqueeRect(); as m) {
+            <rect class="marquee" [attr.x]="m.x" [attr.y]="m.y" [attr.width]="m.width" [attr.height]="m.height" vector-effect="non-scaling-stroke"></rect>
+          }
 
           @if (drawingPoints().length) {
             <g>
@@ -290,16 +333,16 @@
             </g>
           }
 
-          @if (selectedLot(); as lot) {
+          @if (!multiSelection() && selectedLot(); as lot) {
             @for (point of lot.geometry; track $index) {
-              <circle [attr.cx]="point.x" [attr.cy]="point.y" r="9" fill="#fff" stroke="#1A2B4C" stroke-width="3" class="control-point" (pointerdown)="startLotVertexDrag($event, lot, $index)" (dblclick)="deleteLotVertex($event, lot, $index)" title="Glisser pour modifier • double-clic pour supprimer"></circle>
+              <circle [attr.cx]="point.x" [attr.cy]="point.y" [attr.r]="handleRadius()" fill="#fff" stroke="#1A2B4C" [attr.stroke-width]="handleStroke()" class="control-point" (pointerdown)="startLotVertexDrag($event, lot, $index)" (dblclick)="deleteLotVertex($event, lot, $index)"><title>Glisser pour déplacer ce coin · double-clic pour le supprimer</title></circle>
             }
           }
 
           @if (selectedElement(); as element) {
             @if (element.geometry.type !== 'POINT') {
               @for (point of element.geometry.points; track $index) {
-                <circle [attr.cx]="point.x" [attr.cy]="point.y" r="8" fill="#fff" stroke="#1A2B4C" stroke-width="3" class="control-point" (pointerdown)="startElementVertexDrag($event, element, $index)" (dblclick)="deleteElementVertex($event, element, $index)"></circle>
+                <circle [attr.cx]="point.x" [attr.cy]="point.y" [attr.r]="handleRadius()" fill="#fff" stroke="#1A2B4C" [attr.stroke-width]="handleStroke()" class="control-point" (pointerdown)="startElementVertexDrag($event, element, $index)" (dblclick)="deleteElementVertex($event, element, $index)"><title>Glisser pour déplacer ce point · double-clic pour le supprimer</title></circle>
               }
             }
           }
@@ -313,6 +356,23 @@
           }
           <text x="30" y="695" class="canvas-note">Plan vectoriel • grille {{ snapStep() | number:'1.0-0' }} px • {{ snapToGrid() ? 'accrochage actif' : 'accrochage libre' }}</text>
         </svg>
+
+        @if (floatingToolbar(); as tb) {
+          <div class="floating-toolbar" [class.below]="!tb.above" [style.left.px]="tb.left" [style.top.px]="tb.top" (pointerdown)="$event.stopPropagation()">
+            @if (multiSelection()) {
+              <span class="ft-label">{{ selectedIds().size }} lots</span>
+              <button type="button" (click)="selectIlot()" title="Sélectionner tout l’îlot du lot principal">▦ Îlot</button>
+              <button type="button" (click)="clearSelection()" title="Désélectionner (Échap)">✕</button>
+            } @else if (selectedLot(); as lot) {
+              <span class="ft-label">{{ lot.numeroLot }}</span>
+              <button type="button" (click)="openEditLot()" title="Modifier le numéro, le prix, le statut…">✎ Données</button>
+              <button type="button" (click)="openLotMedias()" title="Photos et visite 360°">🧭 Photos</button>
+              <button type="button" (click)="rotateSelectedLot(15)" title="Pivoter de 15°">↻</button>
+              <button type="button" (click)="selectIlot()" title="Sélectionner tout l’îlot {{ lot.numeroIlot }}">▦ Îlot</button>
+              <button type="button" class="danger" (click)="deleteSelectedLotFromInspector()" title="Supprimer le lot">🗑</button>
+            }
+          </div>
+        }
       </div>
 
       <div class="studio-save-strip">
@@ -322,6 +382,24 @@
     </main>
 
     <aside class="right-panel">
+      @if (multiSelection()) {
+        <div class="inspector-header">
+          <div><span class="eyebrow">SÉLECTION MULTIPLE</span><h2>{{ multiSelectionSummary().count }} lots</h2><p>Îlot(s) {{ multiSelectionSummary().ilots }}</p></div>
+        </div>
+        <div class="inspector-grid"><div><span>Surface totale</span><strong>{{ multiSelectionSummary().surface | number:'1.0-0' }} m²</strong></div><div><span>Lots</span><strong class="multi-list">{{ multiSelectionSummary().numeros }}</strong></div></div>
+        <div class="selection-tip"><strong>Déplacer le groupe :</strong> glissez l’un des lots sélectionnés, ou utilisez les flèches du clavier (Maj = pas plus grand).</div>
+        <form class="inspector-section bulk-form" [formGroup]="bulkForm" (ngSubmit)="applyBulkEdit()">
+          <span class="section-kicker">MODIFIER LES {{ multiSelectionSummary().count }} LOTS</span>
+          <label>Prix au m² (FCFA)<input appMontant formControlName="prixM2" placeholder="Inchangé" /></label>
+          <label>Statut<select formControlName="statut"><option value="">Inchangé</option><option value="DISPONIBLE">Disponible</option><option value="RESERVE">Réservé</option><option value="VENDU">Vendu</option><option value="INDISPONIBLE_LITIGE">Indisponible</option></select></label>
+          <label>Îlot<input formControlName="numeroIlot" placeholder="Inchangé" /></label>
+          @if (bulkPreview().hasChanges) {
+            <p class="bulk-preview">{{ bulkPreview().count }} lot(s) modifié(s) · total {{ bulkPreview().total | number:'1.0-0' }} F</p>
+          }
+          <button class="st-btn st-btn-primary full" type="submit" [disabled]="!bulkPreview().hasChanges || isBulkSaving()">{{ isBulkSaving() ? 'Enregistrement…' : 'Appliquer aux lots sélectionnés' }}</button>
+        </form>
+        <div class="inspector-actions"><button class="st-btn st-btn-secondary full" type="button" (click)="selectIlot()">▦ Prendre tout l’îlot</button><button class="st-btn st-btn-secondary full" type="button" (click)="clearSelection()">Tout désélectionner</button></div>
+      } @else {
       <ng-container *ngIf="selectedLot() as lot; else rightElementInspector">
         <div class="inspector-header">
           <div><span class="eyebrow">LOT SÉLECTIONNÉ</span><h2>{{ lot.numeroLot }}</h2><p>{{ lot.reference || 'Référence générée par le backend' }}</p></div>
@@ -345,15 +423,17 @@
         </ng-container>
       </ng-template>
       <ng-template #noSelection>
-        <div class="no-selection"><div class="empty-icon">⌖</div><strong>Commencez la conception</strong><span>Créez un lot, sélectionnez-le, puis choisissez un gabarit dans la bibliothèque.</span></div>
+        <div class="no-selection"><div class="empty-icon">⌖</div><strong>Aucun lot sélectionné</strong><span>Cliquez sur un lot pour voir sa fiche et le modifier.<br />Maj + clic ou Maj + glisser pour en sélectionner plusieurs.</span></div>
       </ng-template>
+      }
     </aside>
   </section>
 
   <div class="canvas-statusbar">
     <span><b>Curseur</b> X {{ cursorPosition().x / pixelsPerMeter() | number:'1.1-1' }} m · Y {{ cursorPosition().y / pixelsPerMeter() | number:'1.1-1' }} m</span>
     <span><b>Échelle</b> 1 m = {{ pixelsPerMeter() | number:'1.0-2' }} px</span>
-    <span><b>Navigation</b> molette = zoom · {{ isPanMode() ? 'glisser = déplacer le plan' : 'glisser un lot = déplacer le lot' }}</span>
+    <span class="gestures"><b>Souris</b> glisser un lot = le déplacer · Maj + clic/glisser = sélection multiple · glisser le fond = déplacer la vue · molette = zoom</span>
+    <span class="gestures"><b>Clavier</b> flèches = ajuster (Maj ×5) · Ctrl+Z = annuler · Échap = désélectionner</span>
   </div>
 
   <section class="inventory-card">
@@ -418,6 +498,8 @@
     <app-svg-import-dialog
       [programmeId]="prog.id"
       [existingLots]="existingLotRefs()"
+      [planMasseId]="planMasse()?.id ?? null"
+      [existingElements]="existingElementRefs()"
       [canvasWidth]="canvasWidth"
       [canvasHeight]="canvasHeight"
       (closed)="isImportOpen.set(false)"

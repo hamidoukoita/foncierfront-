@@ -15,6 +15,7 @@ import { LoadingSkeletonComponent } from '../../shared/components/loading-skelet
 import { PlanMasseComponent } from '../../shared/components/plan-masse/plan-masse.component';
 import { ConfirmDialogComponent } from '../../shared/components/confirm-dialog/confirm-dialog.component';
 import { MatIcon } from '@angular/material/icon';
+import { lireEchellePlan, lirePointsGeometrie, resumerProblemes, verifierPlan } from '../../core/utils/plan-coherence';
 import { ApercuMediasService, PanoramaAffichable } from '../../core/services/apercu-medias.service';
 import { FoncierCardComponent } from '../../shared/components/foncier-card/foncier-card.component';
 import { PanoramaModalComponent } from '../../shared/components/panorama-modal/panorama-modal.component';
@@ -26,7 +27,6 @@ import { titreFoncierValide } from '../../core/utils/titre-foncier';
 
 type ProgrammeFilter = 'TOUS' | 'PUBLIES' | 'BROUILLONS';
 
-type ProgrammeStatutForm = 'PUBLIE' | 'BROUILLON' | 'ARCHIVE';
 
 @Component({
   selector: 'app-programmes',
@@ -133,7 +133,6 @@ export class ProgrammesComponent implements OnInit {
     const lots = s.lots === 0 ? 'aucun lot' : `${s.lots} lot${s.lots > 1 ? 's' : ''}`;
     return `Le programme « ${s.nom} » sera définitivement supprimé, avec son plan de masse (routes, espaces verts, équipements) et ${lots}. Cette action est irréversible.`;
   });
-  readonly attachedVisuel3D = signal<string | null>(null);
 
   readonly programmes = this.societeService.programmes;
   readonly parcelles = this.societeService.parcelles;
@@ -150,7 +149,6 @@ export class ProgrammesComponent implements OnInit {
     electriciteEdm: [false],
     voirieBitumee: [false],
     avancement: [0, [Validators.min(0), Validators.max(100)]],
-    statut: ['PUBLIE' as ProgrammeStatutForm],
   });
 
   ngOnInit(): void {
@@ -216,7 +214,6 @@ export class ProgrammesComponent implements OnInit {
   openCreateModal(): void {
     this.submitError.set(null);
     this.isSubmitting.set(false);
-    this.attachedVisuel3D.set(null);
     this.programmeForm.reset({
       nom: '',
       localisation: '',
@@ -229,7 +226,6 @@ export class ProgrammesComponent implements OnInit {
       electriciteEdm: false,
       voirieBitumee: false,
       avancement: 0,
-      statut: 'PUBLIE',
     });
     this.isCreateModalOpen.set(true);
   }
@@ -255,7 +251,6 @@ export class ProgrammesComponent implements OnInit {
       electriciteEdm: prog.electriciteEdm ?? false,
       voirieBitumee: prog.voirieBitumee ?? false,
       avancement: prog.avancement ?? 0,
-      statut: prog.statut,
     });
     this.isEditModalOpen.set(true);
   }
@@ -293,7 +288,6 @@ export class ProgrammesComponent implements OnInit {
       electriciteEdm: value.electriciteEdm,
       voirieBitumee: value.voirieBitumee,
       avancement: value.avancement,
-      statut: value.statut,
     }).subscribe({
       next: (response) => {
         this.isSubmitting.set(false);
@@ -316,17 +310,8 @@ export class ProgrammesComponent implements OnInit {
     });
   }
 
-  suspendreBrouillon(): void {
-    this.programmeForm.patchValue({ statut: 'BROUILLON' });
-    this.saveProgramme('BROUILLON');
-  }
-
-  publierProgramme(): void {
-    this.programmeForm.patchValue({ statut: 'PUBLIE' });
-    this.saveProgramme('PUBLIE');
-  }
-
-  private saveProgramme(statutTarget: 'PUBLIE' | 'BROUILLON'): void {
+  /** Le programme est toujours créé en brouillon : la société le publie quand il est prêt. */
+  creerProgramme(): void {
     this.submitError.set(null);
     if (this.programmeForm.invalid) {
       this.programmeForm.markAllAsTouched();
@@ -350,19 +335,15 @@ export class ProgrammesComponent implements OnInit {
       voirieBitumee: value.voirieBitumee,
       avancement: value.avancement,
       description: value.description.trim(),
-      statut: statutTarget,
     }).subscribe({
       next: (created) => {
         this.isSubmitting.set(false);
         this.closeCreateModal();
         this.societeService.getProgrammes().subscribe();
-        const prefix = statutTarget === 'PUBLIE' ? 'Programme publié' : 'Brouillon enregistré';
         const createdId = created.data?.id;
         this.toast.success(
-          prefix,
-          createdId
-            ? `« ${value.nom.trim()} » est enregistré. Le Studio Plan de masse va maintenant permettre de créer ses lots.`
-            : `« ${value.nom.trim()} » est enregistré.`,
+          'Programme créé en brouillon',
+          `« ${value.nom.trim()} » n’est pas encore visible des acquéreurs. Créez ses lots dans le Studio, puis publiez-le quand il est prêt.`,
         );
         if (createdId) {
           this.router.navigate(['/societe/programmes', createdId, 'plan-masse']);
@@ -373,6 +354,93 @@ export class ProgrammesComponent implements OnInit {
         const message = this.apiErrorMessage(error, 'Impossible d’enregistrer le programme pour le moment.');
         this.submitError.set(message);
         this.toast.error('Enregistrement impossible', message);
+      },
+    });
+  }
+
+  // ---------------------------------------------------------------------------
+  // Publication
+  // ---------------------------------------------------------------------------
+
+  /** Programme dont on confirme la publication ou le retrait. */
+  readonly programmeAPublier = signal<Programme | null>(null);
+  readonly publicationEnCours = signal(false);
+
+  readonly publicationTitre = computed(() =>
+    this.programmeAPublier()?.statut === 'PUBLIE' ? 'Retirer ce programme de la publication ?' : 'Publier ce programme ?',
+  );
+
+  readonly publicationMessage = computed(() => {
+    const prog = this.programmeAPublier();
+    if (!prog) return '';
+    if (prog.statut === 'PUBLIE') {
+      return `« ${prog.nom} » repassera en brouillon : les acquéreurs ne le verront plus. Impossible s’il a déjà des lots réservés ou vendus.`;
+    }
+    const sansLots = prog.lotsTotal === 0 ? ' Attention : il n’a encore aucun lot.' : '';
+    const base = `« ${prog.nom} » et ses ${prog.lotsTotal} lot(s) seront visibles des acquéreurs, qui pourront demander une visite et réserver.${sansLots}`;
+    const controle = this.controlePublication();
+    if (!controle) return `${base}\n\nVérification du plan en cours…`;
+    if (!controle.resume) return `${base}\n\n✓ Plan vérifié : aucun problème détecté.`;
+    const details = controle.details.map((d) => `• ${d}`).join('\n');
+    return `${base}\n\n⚠ À vérifier : ${controle.resume}.\n${details}\n\nVous pouvez publier quand même, ou corriger d’abord dans le Studio plan de masse.`;
+  });
+
+  /** Points relevés sur le plan du programme à publier (null pendant le contrôle). */
+  readonly controlePublication = signal<{ resume: string; details: string[] } | null>(null);
+
+  demanderPublication(prog: Programme): void {
+    this.controlePublication.set(null);
+    this.programmeAPublier.set(prog);
+    if (prog.statut === 'PUBLIE') return;
+    forkJoin({
+      lots: this.societeService.getLotsByProgramme(prog.id),
+      plan: this.societeService.getPlanMasseByProgramme(prog.id),
+    }).subscribe(({ lots, plan }) => {
+      if (this.programmeAPublier()?.id !== prog.id) return;
+      const problemes = verifierPlan(
+        lots.map((l) => ({
+          id: l.id,
+          numero: l.designation,
+          ilot: l.numeroIlot ?? '',
+          superficie: l.superficieM2,
+          prix: l.prixFcfa,
+          points: lirePointsGeometrie(l.geometryJson),
+        })),
+        lireEchellePlan(plan?.plan),
+      );
+      this.controlePublication.set({
+        resume: resumerProblemes(problemes),
+        details: problemes.slice(0, 4).map((p) => p.message),
+      });
+    });
+  }
+
+  annulerPublication(): void {
+    if (!this.publicationEnCours()) this.programmeAPublier.set(null);
+  }
+
+  confirmerPublication(): void {
+    const prog = this.programmeAPublier();
+    if (!prog || this.publicationEnCours()) return;
+    const publier = prog.statut !== 'PUBLIE';
+    this.publicationEnCours.set(true);
+    this.societeService.changerPublication(prog.id, publier).subscribe({
+      next: () => {
+        this.publicationEnCours.set(false);
+        this.programmeAPublier.set(null);
+        if (publier) {
+          this.toast.success('Programme publié', `« ${prog.nom} » est maintenant visible des acquéreurs.`);
+        } else {
+          this.toast.info('Programme en brouillon', `« ${prog.nom} » n’est plus visible des acquéreurs.`);
+        }
+      },
+      error: (error) => {
+        this.publicationEnCours.set(false);
+        this.programmeAPublier.set(null);
+        this.toast.error(
+          publier ? 'Publication impossible' : 'Retrait impossible',
+          this.apiErrorMessage(error, 'L’opération n’a pas pu aboutir.'),
+        );
       },
     });
   }
@@ -401,19 +469,6 @@ export class ProgrammesComponent implements OnInit {
 
   attachPlanMasseHint(): void {
     this.toast.info('Plan de masse', 'Le plan se construit dans le Studio Plan de masse.');
-  }
-
-  attacherVisuel3D(): void {
-    const input = document.createElement('input');
-    input.type = 'file';
-    input.accept = 'image/*,.obj,.gltf,.glb';
-    input.onchange = (event: Event) => {
-      const file = (event.target as HTMLInputElement).files?.[0];
-      if (!file) return;
-      this.attachedVisuel3D.set(file.name);
-      this.toast.info('Visuel 3D sélectionné', 'Le fichier est sélectionné localement. Le backend actuel ne propose pas encore de stockage binaire pour ce visuel.');
-    };
-    input.click();
   }
 
   /**

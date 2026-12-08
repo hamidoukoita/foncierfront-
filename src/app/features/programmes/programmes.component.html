@@ -130,6 +130,17 @@
             <button type="button" class="card-tool" (click)="openEditModal(prog)" title="Modifier le programme" aria-label="Modifier le programme">
               <mat-icon>edit</mat-icon>
             </button>
+            @if (prog.statut === 'PUBLIE') {
+              <button
+                type="button"
+                class="card-tool"
+                (click)="demanderPublication(prog)"
+                title="Retirer de la publication"
+                aria-label="Retirer de la publication"
+              >
+                <mat-icon>unpublished</mat-icon>
+              </button>
+            }
             <button
               type="button"
               class="card-tool card-tool-danger"
@@ -153,6 +164,14 @@
             <span [class.on]="prog.electriciteEdm">Électricité</span>
             <span [class.on]="prog.voirieBitumee">Voirie</span>
           </div>
+          @if (prog.statut === 'BROUILLON') {
+            <div class="brouillon-bandeau">
+              <span><mat-icon>visibility_off</mat-icon> Non visible des acquéreurs</span>
+              <button type="button" class="bouton bouton-primaire bouton-sm" (click)="demanderPublication(prog)">
+                Publier
+              </button>
+            </div>
+          }
 
           <ng-container carte-actions>
             <button appCarteAction icone="360" variante="primaire" type="button" (click)="ouvrir360(prog)">Visualisation 360°</button>
@@ -191,7 +210,7 @@
         <div class="form-error">⚠ {{ submitError() }}</div>
       }
 
-      <form [formGroup]="programmeForm" (ngSubmit)="publierProgramme()" class="program-form">
+      <form [formGroup]="programmeForm" (ngSubmit)="creerProgramme()" class="program-form">
         <section class="form-section">
           <div class="form-section-heading">
             <span>01</span>
@@ -297,43 +316,18 @@
           </div>
         </section>
 
-        <section class="visuel3d-card">
-          <div>
-            <strong>Visuel 3D</strong
-            ><small>{{
-              attachedVisuel3D() || 'Optionnel : image ou modèle 3D de présentation'
-            }}</small>
-          </div>
-          <div class="visuel-actions">
-            <button type="button" class="bouton bouton-contour bouton-sm" (click)="attacherVisuel3D()">
-              📎 Attacher
-            </button>
-            @if (attachedVisuel3D()) {
-              <button type="button" class="bouton bouton-danger bouton-sm" (click)="attachedVisuel3D.set(null)">
-                Retirer
-              </button>
-            }
-          </div>
-        </section>
-
         <div class="program-modal-footer">
-          <button
-            type="button"
-            class="bouton bouton-contour"
-            (click)="suspendreBrouillon()"
-            [disabled]="isSubmitting()"
-          >
-            Enregistrer le brouillon
-          </button>
+          <p class="brouillon-note">
+            Le programme est créé en <strong>brouillon</strong> : il ne sera visible des acquéreurs
+            qu’une fois publié par vous.
+          </p>
           <div class="footer-primary-group">
-            <button type="button" class="bouton bouton-discret" (click)="attacherVisuel3D()">
-              Attacher un visuel 3D</button
-            ><button
+            <button
               type="submit"
               class="bouton bouton-primaire"
               [disabled]="isSubmitting() || programmeForm.invalid"
             >
-              {{ isSubmitting() ? 'Enregistrement…' : 'Créer et publier' }} <span>→</span>
+              {{ isSubmitting() ? 'Enregistrement…' : 'Créer le programme' }} <span>→</span>
             </button>
           </div>
         </div>
@@ -397,13 +391,6 @@
           >
         </div>
         <div class="edit-bottom-grid">
-          <label
-            >Statut<select formControlName="statut">
-              <option value="PUBLIE">Publié</option>
-              <option value="BROUILLON">Brouillon</option>
-              <option value="ARCHIVE">Archivé</option>
-            </select></label
-          >
           <div class="progress-editor">
             <div>
               <strong>{{ programmeForm.controls.avancement.value }}%</strong><span>Avancement</span>
@@ -425,6 +412,18 @@
     </div>
   </div>
 }
+
+<app-confirm-dialog
+  [isOpen]="programmeAPublier() !== null"
+  [title]="publicationTitre()"
+  [message]="publicationMessage()"
+  [confirmText]="programmeAPublier()?.statut === 'PUBLIE' ? 'Retirer' : 'Publier'"
+  cancelText="Annuler"
+  [variant]="programmeAPublier()?.statut === 'PUBLIE' ? 'warning' : 'primary'"
+  (confirmed)="confirmerPublication()"
+  (cancelled)="annulerPublication()"
+>
+</app-confirm-dialog>
 
 <app-confirm-dialog
   [isOpen]="programmeToDeleteId() !== null"

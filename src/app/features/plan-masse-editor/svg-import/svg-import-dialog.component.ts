@@ -1,5 +1,6 @@
 import { ChangeDetectionStrategy, Component, DestroyRef, computed, inject, input, output, signal } from '@angular/core';
 import { CommonModule } from '@angular/common';
+import { Observable } from 'rxjs';
 import { DomSanitizer, SafeHtml } from '@angular/platform-browser';
 import { SocieteService } from '../../../core/services/societe.service';
 import { ToastService } from '../../../core/services/toast.service';
@@ -8,6 +9,7 @@ import { LotProgrammeRequestBackend } from '../../../core/models/backend.models'
 import { StatutLot } from '../../../core/models/societe.models';
 import {
   Calibration,
+  DetectedEquipement,
   DetectedLot,
   DetectionMode,
   SvgPlanAnalysis,
@@ -29,8 +31,19 @@ export interface SvgImportResult {
   created: number;
   updated: number;
   failed: number;
+  /** Équipements (espaces verts, école…) ajoutés comme éléments du plan. */
+  elementsCreated: number;
   firstError?: string;
 }
+
+/** Élément déjà présent sur le plan : évite de recréer un équipement à chaque nouvel import. */
+export interface ExistingElementRef {
+  type: string;
+  center: { x: number; y: number };
+}
+
+/** Marque les éléments créés par l'import : leur dessin est déjà dans le fond du plan. */
+export const ORIGINE_IMPORT_STYLE = JSON.stringify({ origine: 'IMPORT_SVG' });
 
 export interface ImportRow {
   lot: DetectedLot;
@@ -74,6 +87,9 @@ export class SvgImportDialogComponent {
 
   readonly programmeId = input.required<number>();
   readonly existingLots = input.required<ExistingLotRef[]>();
+  /** Plan de masse qui recevra les équipements reconnus (null : ils ne sont pas créés). */
+  readonly planMasseId = input<number | null>(null);
+  readonly existingElements = input<ReadonlyArray<ExistingElementRef>>([]);
   readonly canvasWidth = input(1200);
   readonly canvasHeight = input(720);
 
@@ -85,6 +101,7 @@ export class SvgImportDialogComponent {
   readonly parseResult = signal<SvgPlanParseResult | null>(null);
   readonly error = signal<string | null>(null);
   readonly included = signal<ReadonlySet<string>>(new Set());
+  readonly includedEquipements = signal<ReadonlySet<string>>(new Set());
   readonly calibKind = signal<CalibrationKind>('UNIT_METERS');
   readonly calibValue = signal(1);
   readonly prixM2 = signal(0);
@@ -99,6 +116,11 @@ export class SvgImportDialogComponent {
   readonly analysis = computed<SvgPlanAnalysis | null>(() => this.parseResult()?.analysis ?? null);
   readonly allLots = computed(() => this.analysis()?.lots ?? []);
   readonly includedLots = computed(() => this.allLots().filter((l) => this.included().has(l.key)));
+  readonly equipements = computed<DetectedEquipement[]>(() => this.analysis()?.equipements ?? []);
+  /** Équipements cochés qui n'existent pas déjà sur le plan (même type, même endroit). */
+  readonly equipementsToCreate = computed(() =>
+    this.equipements().filter((eq) => this.includedEquipements().has(eq.key) && !this.alreadyOnPlan(eq)),
+  );
   readonly hasTextAreas = computed(() => this.includedLots().some((l) => l.superficieTexteM2));
 
   readonly calibration = computed<Calibration | null>(() => {
@@ -122,7 +144,19 @@ export class SvgImportDialogComponent {
     return resolveScale(a, this.includedLots(), c);
   });
 
-  readonly background = computed(() => this.parseResult()?.buildBackground(this.included()) ?? null);
+  /**
+   * Faux (par défaut) : une forme décochée n'apparaît nulle part sur le plan, ni comme lot ni dans
+   * le fond. Vrai : elle reste dessinée comme simple décor (forme détectée à tort comme un lot).
+   */
+  readonly keepExcludedAsDecor = signal(false);
+  readonly background = computed(() => {
+    const result = this.parseResult();
+    if (!result) return null;
+    const imported = this.included();
+    const removed = this.keepExcludedAsDecor() ? imported : new Set(this.allLots().map((l) => l.key));
+    return result.buildBackground(removed, imported, this.includedEquipements());
+  });
+  readonly excludedCount = computed(() => this.allLots().length - this.included().size);
   readonly previewBackground = computed<SafeHtml>(() =>
     // Le balisage provient de notre assainisseur (liste blanche) : il est sûr à injecter.
     this.sanitizer.bypassSecurityTrustHtml(this.background()?.markup ?? ''),
@@ -252,6 +286,7 @@ export class SvgImportDialogComponent {
     this.error.set(null);
     this.parseResult.set(result);
     this.included.set(new Set(result.analysis.lots.map((l) => l.key)));
+    this.includedEquipements.set(new Set(result.analysis.equipements.map((e) => e.key)));
 
     // Échelle : si le plan indique ses superficies (« 450 m² »), on s'en sert pour calibrer seul.
     const withText = result.analysis.lots.filter((l) => l.superficieTexteM2).length;
@@ -271,6 +306,34 @@ export class SvgImportDialogComponent {
       else next.add(key);
       return next;
     });
+  }
+
+  toggleEquipement(key: string): void {
+    this.includedEquipements.update((set) => {
+      const next = new Set(set);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
+  }
+
+  alreadyOnPlan(eq: DetectedEquipement): boolean {
+    return this.existingElements().some(
+      (e) => e.type === eq.type && Math.hypot(e.center.x - eq.center.x, e.center.y - eq.center.y) < 25,
+    );
+  }
+
+  equipementLabel(type: DetectedEquipement['type']): string {
+    const labels: Record<DetectedEquipement['type'], string> = {
+      ESPACE_VERT: '🌳 Espace vert',
+      ECOLE: '🎓 École',
+      MOSQUEE: '☪ Mosquée',
+      EGLISE: '✝ Église',
+      MARCHE: '⌂ Marché',
+      COMMERCE: '▦ Commerce',
+      EQUIPEMENT_PUBLIC: '⚕ Équipement public',
+    };
+    return labels[type];
   }
 
   setAll(include: boolean): void {
@@ -340,19 +403,43 @@ export class SvgImportDialogComponent {
       return () => this.api.createLotProgramme(request);
     });
 
+    // Équipements reconnus : créés comme éléments du plan, après les lots.
+    const planMasseId = this.planMasseId();
+    const equipements = planMasseId === null ? [] : this.equipementsToCreate();
+    const lotTaskCount = tasks.length;
+    const allTasks: Array<() => Observable<unknown>> = [
+      ...tasks,
+      ...equipements.map((eq) => () =>
+        this.api.createPlanMasseElement({
+          type: eq.type,
+          nom: eq.nom,
+          geometryJson: JSON.stringify({ type: 'POLYGON', points: eq.points.map((p) => ({ x: round1(p.x), y: round1(p.y) })) }),
+          styleJson: ORIGINE_IMPORT_STYLE,
+          visible: true,
+          zIndex: 0,
+          planMasseId: planMasseId as number,
+        }),
+      ),
+    ];
+
     this.cancelled = false;
     this.busy.set(true);
-    this.progress.set({ done: 0, total: tasks.length });
+    this.progress.set({ done: 0, total: allTasks.length });
 
-    runBounded(tasks, 5, (done, total) => this.progress.set({ done, total })).subscribe({
+    runBounded(allTasks, 5, (done, total) => this.progress.set({ done, total })).subscribe({
       next: (outcomes) => {
         this.busy.set(false);
         if (this.cancelled) return;
         let created = 0;
         let updated = 0;
         let failed = 0;
+        let elementsCreated = 0;
         let firstError: string | undefined;
         outcomes.forEach((o, i) => {
+          if (i >= lotTaskCount) {
+            if (o.ok) elementsCreated++;
+            return;
+          }
           if (o.ok) {
             if (rows[i].existingId === null) created++;
             else updated++;
@@ -371,6 +458,7 @@ export class SvgImportDialogComponent {
           created,
           updated,
           failed,
+          elementsCreated,
           firstError,
         });
       },

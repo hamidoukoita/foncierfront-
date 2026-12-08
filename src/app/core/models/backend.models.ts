@@ -52,6 +52,9 @@ export interface ProgrammeFoncierBackend {
   superficieTotale: number;
   statut: StatutProgrammeBackend;
   dateCreation: string;
+  /** Visible des acquéreurs ; faux tant que la société garde le programme en brouillon. */
+  publie: boolean;
+  datePublication?: string | null;
   avancement: number;
   eauSomapep: boolean;
   electriciteEdm: boolean;

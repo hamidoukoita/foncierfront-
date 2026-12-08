@@ -117,3 +117,62 @@
 
 /* Import SVG : fond et contrôles */
 .import-card{border-color:#cfe0d3;background:#f6faf6}.bg-controls{margin-top:8px}.bg-opacity{display:block;font-size:9px;font-weight:800;color:#637082}.bg-opacity input[type=range]{margin-top:6px;padding:0;border:0;width:100%}.bg-controls .secondary-action{margin-top:8px}.imported-bg{pointer-events:none}
+
+/* Fluidité : pas d'effet coûteux sur chaque lot, retour visuel net au survol et à la sélection */
+.lot-shape{stroke:#fff;stroke-width:1.5;cursor:grab;transition:none}
+.lot-shape:hover{filter:none;stroke:#1A2B4C;stroke-width:2}
+.lot-shape:active{cursor:grabbing}
+.lot-shape.selected{filter:none;stroke:#1A2B4C;stroke-width:3;fill-opacity:.95}
+.lot-label{pointer-events:none;user-select:none}
+.control-point{cursor:grab}
+.control-point:hover{fill:#E5A96A}
+.plan-canvas{cursor:grab;user-select:none;-webkit-user-select:none}
+.plan-canvas:active{cursor:grabbing}
+.viewport-controls button:disabled{opacity:.35;cursor:not-allowed}
+.viewport-controls button{padding:0 7px}
+.canvas-statusbar .gestures{white-space:nowrap}
+@media(max-width:1300px){.canvas-statusbar{flex-wrap:wrap}}
+
+/* Sélection multiple */
+.lot-shape.in-selection{stroke:#1A2B4C;stroke-width:2.5;stroke-dasharray:6 3}
+.lot-shape.selected.in-selection{stroke-dasharray:none}
+.marquee{fill:rgba(26,43,76,.08);stroke:#1A2B4C;stroke-width:1.5;stroke-dasharray:6 4;pointer-events:none}
+.multi-list{font-size:10px!important;white-space:normal;line-height:1.4}
+
+/* Barre d'outils flottante au-dessus de la sélection */
+.canvas-wrap{position:relative}
+.floating-toolbar{position:absolute;z-index:4;transform:translate(-50%,-100%);display:flex;align-items:center;gap:3px;padding:4px;background:#1A2B4C;border-radius:11px;box-shadow:0 10px 24px rgba(20,29,43,.28);white-space:nowrap}
+.floating-toolbar.below{transform:translate(-50%,0)}
+.floating-toolbar .ft-label{color:#fff;font-size:11px;font-weight:900;padding:0 8px 0 6px;border-right:1px solid rgba(255,255,255,.2);margin-right:2px}
+.floating-toolbar button{border:0;background:transparent;color:#fff;font-size:11px;font-weight:800;padding:6px 8px;border-radius:8px;cursor:pointer}
+.floating-toolbar button:hover{background:rgba(255,255,255,.14)}
+.floating-toolbar button.danger:hover{background:#C64B4B}
+
+/* Panneau gauche simplifié */
+.quick-help ul{margin:8px 0 0;padding:0 0 0 14px;display:flex;flex-direction:column;gap:5px}
+.quick-help li{font-size:10.5px;line-height:1.45;color:#5f6b79}
+.quick-help b{color:#1A2B4C}
+.advanced-tools{border:1px solid #eee9df;border-radius:14px;background:#fbfaf7}
+.advanced-tools summary{list-style:none;cursor:pointer;padding:12px 13px;display:flex;flex-direction:column;gap:2px}
+.advanced-tools summary::-webkit-details-marker{display:none}
+.advanced-tools summary span{font-size:13px;font-weight:850;color:#1A2B4C}
+.advanced-tools summary span::before{content:'▸ ';color:#84909e}
+.advanced-tools[open] summary span::before{content:'▾ '}
+.advanced-tools summary small{font-size:9.5px;color:#84909e}
+.advanced-body{display:flex;flex-direction:column;gap:10px;padding:0 10px 10px}
+.import-card .secondary-action.full{margin-top:8px}
+
+/* Modification en série */
+.bulk-form{display:flex;flex-direction:column;gap:8px}
+.bulk-form label{display:block}
+.bulk-preview{margin:0;font-size:10px;font-weight:800;color:#2f6b43;background:#edf5ef;border-radius:8px;padding:6px 8px}
+
+/* Vérification du plan */
+.check-card{border-color:#f1d6b0;background:#fffaf2}
+.check-card.ok{border-color:#cfe0d3;background:#f6faf6}
+.count-badge.ok{background:#e3f1e6;color:#2f6b43}
+.check-list{list-style:none;margin:8px 0 0;padding:0;display:flex;flex-direction:column;gap:4px}
+.check-list button{width:100%;text-align:left;border:1px solid #efe4d2;background:#fff;border-radius:8px;padding:6px 8px;font-size:10px;line-height:1.35;color:#5f4a2a;cursor:pointer}
+.check-list button:hover{border-color:#d9b57f}
+.check-list button[data-type="CHEVAUCHEMENT"],.check-list button[data-type="DOUBLON"]{border-color:#f0c9c9;color:#9b3434}
+.check-more{margin-top:6px;border:0;background:none;color:#a36c1f;font-size:10px;font-weight:900;cursor:pointer;padding:0}

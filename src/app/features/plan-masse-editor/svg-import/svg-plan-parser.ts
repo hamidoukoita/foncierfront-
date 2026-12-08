@@ -55,8 +55,29 @@ export interface FitTransform {
   ty: number;
 }
 
+/** Types d'équipements reconnus dans le décor (mêmes valeurs que les éléments du plan côté backend). */
+export type EquipementType =
+  | 'ESPACE_VERT'
+  | 'ECOLE'
+  | 'MOSQUEE'
+  | 'EGLISE'
+  | 'MARCHE'
+  | 'COMMERCE'
+  | 'EQUIPEMENT_PUBLIC';
+
+/** Zone du décor reconnue comme un équipement (espace vert, école…) : elle deviendra un élément du plan. */
+export interface DetectedEquipement {
+  key: string;
+  type: EquipementType;
+  nom: string;
+  /** Contour en coordonnées du canevas du Studio. */
+  points: Pt[];
+  center: Pt;
+}
+
 export interface SvgPlanAnalysis {
   lots: DetectedLot[];
+  equipements: DetectedEquipement[];
   fit: FitTransform;
   warnings: string[];
   stats: { shapes: number; closedShapes: number; texts: number; containers: number };
@@ -74,7 +95,17 @@ export interface SvgPlanParseResult {
   ok: boolean;
   error?: string;
   analysis?: SvgPlanAnalysis;
-  buildBackground(includedKeys: ReadonlySet<string>): BackgroundResult;
+  /**
+   * Fond du plan, sans les formes de `removedKeys` (ni leurs numéros et superficies écrits).
+   * `importedKeys` : lots réellement importés ; un îlot qui n'en contient aucun et qui contenait
+   * des formes retirées disparaît aussi (avec son étiquette « Îlot X »). Par défaut = `removedKeys`.
+   */
+  buildBackground(
+    removedKeys: ReadonlySet<string>,
+    importedKeys?: ReadonlySet<string>,
+    /** Équipements créés comme éléments : leur nom écrit est retiré du fond (l'icône l'affiche). */
+    equipementKeys?: ReadonlySet<string>,
+  ): BackgroundResult;
 }
 
 // ---------------------------------------------------------------------------
@@ -97,6 +128,56 @@ const LOT_NAME_RES: readonly RegExp[] = [
 const ILOT_RE = /(?:^|[^a-z0-9])(?:ilot|bloc|block|section)\s*[-_ .:°n]*\s*([a-z0-9]{1,4})(?![a-z0-9])/i;
 const NUMBER_TEXT_RE = /^(?:lot|parcelle|parc|l|p|n°|n)?\s*[-.:°]?\s*0*(\d{1,4}[a-z]?)$/i;
 const AREA_TEXT_RE = /(\d[\d\s.,]*)\s*(?:m2|m²|m\^2|mc|ca)(?![a-z0-9])/i;
+
+const EQUIPEMENT_RULES: ReadonlyArray<{ type: EquipementType; re: RegExp }> = [
+  { type: 'ESPACE_VERT', re: /espace[\s_-]*vert|jardin|square|\bparc\b|verdure|zone[\s_-]*verte/i },
+  { type: 'ECOLE', re: /ecole|lycee|college|school|creche|maternelle/i },
+  { type: 'MOSQUEE', re: /mosquee|mosque/i },
+  { type: 'EGLISE', re: /eglise|chapelle|church|paroisse/i },
+  { type: 'MARCHE', re: /marche\b|market/i },
+  { type: 'COMMERCE', re: /commerce|boutique|magasin|centre[\s_-]*commercial|shop/i },
+  { type: 'EQUIPEMENT_PUBLIC', re: /sante|cscom|dispensaire|hopital|clinique|mairie|police|gendarmerie|poste\b|equipement|stade|terrain[\s_-]*de[\s_-]*sport/i },
+];
+
+const EQUIPEMENT_LIBELLES: Record<EquipementType, string> = {
+  ESPACE_VERT: 'Espace vert',
+  ECOLE: 'École',
+  MOSQUEE: 'Mosquée',
+  EGLISE: 'Église',
+  MARCHE: 'Marché',
+  COMMERCE: 'Commerce',
+  EQUIPEMENT_PUBLIC: 'Équipement public',
+};
+
+export function matchEquipement(label: string): EquipementType | null {
+  const clean = stripAccents(label);
+  return EQUIPEMENT_RULES.find((r) => r.re.test(clean))?.type ?? null;
+}
+
+/** Vrai pour un remplissage nettement vert (#a7d3a0, rgb(90,160,80), green…). */
+export function isGreenFill(fill: string): boolean {
+  const v = fill.trim().toLowerCase();
+  if (['green', 'darkgreen', 'forestgreen', 'seagreen', 'olivedrab', 'yellowgreen', 'limegreen', 'mediumseagreen', 'darkseagreen', 'lightgreen', 'palegreen'].includes(v)) return true;
+  let r: number, g: number, b: number;
+  const hex = /^#([0-9a-f]{3}|[0-9a-f]{6})$/.exec(v);
+  const rgb = /^rgba?\(\s*(\d+)[\s,]+(\d+)[\s,]+(\d+)/.exec(v);
+  if (hex) {
+    const h = hex[1].length === 3 ? hex[1].split('').map((c) => c + c).join('') : hex[1];
+    [r, g, b] = [0, 2, 4].map((i) => parseInt(h.slice(i, i + 2), 16));
+  } else if (rgb) {
+    [r, g, b] = [rgb[1], rgb[2], rgb[3]].map(Number);
+  } else {
+    return false;
+  }
+  return g > r + 15 && g > b + 10;
+}
+
+/** « ESPACE VERT » → « Espace vert » ; un nom en casse mixte est gardé tel quel. */
+function prettyName(value: string): string {
+  const t = value.replace(/\s+/g, ' ').trim().slice(0, 80);
+  if (t !== t.toUpperCase()) return t;
+  return t.charAt(0) + t.slice(1).toLowerCase();
+}
 
 function stripAccents(value: string): string {
   return value.normalize('NFD').replace(/[\u0300-\u036f]/g, '');
@@ -605,6 +686,40 @@ export function parseSvgPlan(svgText: string, options: ParseOptions): SvgPlanPar
     };
   });
 
+  // --- Équipements du décor (espaces verts, école, mosquée…) -------------------------
+  const lotShapes = new Set(drafts.map((d) => d.shape));
+  const medianLotArea = median(drafts.map((d) => d.shape.area));
+  const textsInside = (sh: Shape): TextItem[] =>
+    ctx.texts.filter((t) => {
+      const p = t.center;
+      return p.x >= sh.bbox.minX && p.x <= sh.bbox.maxX && p.y >= sh.bbox.minY && p.y <= sh.bbox.maxY && pointInPolygon(p, sh.points);
+    });
+  const equipementTextIds = new Map<string, number[]>();
+  const equipements: DetectedEquipement[] = [];
+  const seenElements = new Set<number>();
+  for (const sh of closedShapes) {
+    if (lotShapes.has(sh) || containers.has(sh) || seenElements.has(sh.elId)) continue;
+    if (sh.area > frameArea * 0.35 || (medianLotArea > 0 && sh.area < medianLotArea * 0.3)) continue;
+    const texts = textsInside(sh);
+    const labelType = matchEquipement([sh.label, ...sh.groupLabels].join(' '));
+    const textMatch = texts.map((t) => ({ t, type: matchEquipement(t.content) })).find((x) => x.type);
+    let type = labelType ?? textMatch?.type ?? null;
+    if (!type && isGreenFill(sh.fill) && (medianLotArea <= 0 || sh.area >= medianLotArea * 0.8)) type = 'ESPACE_VERT';
+    if (!type) continue;
+    seenElements.add(sh.elId);
+    const key = `eq-${equipements.length}`;
+    const nameText = textMatch?.t ?? texts.find((t) => parseAreaText(t.content) === null && !NUMBER_TEXT_RE.test(t.content));
+    const points = sh.points.map(toCanvas);
+    equipements.push({
+      key,
+      type,
+      nom: nameText ? prettyName(nameText.content) : EQUIPEMENT_LIBELLES[type],
+      points,
+      center: polygonCentroid(points),
+    });
+    equipementTextIds.set(key, nameText ? [nameText.elId] : []);
+  }
+
   const autoCount = lots.filter((l) => l.numeroAuto).length;
   if (autoCount > 0) {
     warnings.push(
@@ -627,13 +742,59 @@ export function parseSvgPlan(svgText: string, options: ParseOptions): SvgPlanPar
     textIdsByLot.set(`lot-${i}`, ids);
   });
 
-  const buildBackground = (includedKeys: ReadonlySet<string>): BackgroundResult => {
+  const centroidByLot = new Map<string, Pt>();
+  drafts.forEach((d, i) => centroidByLot.set(`lot-${i}`, d.shape.centroid));
+
+  /** Îlots devenus vides : aucune forme importée, au moins une forme retirée. */
+  const emptiedContainers = (removedKeys: ReadonlySet<string>, importedKeys: ReadonlySet<string>): Shape[] => {
+    const removedOnly = [...removedKeys].filter((k) => !importedKeys.has(k));
+    if (!removedOnly.length) return [];
+    const inside = (c: Shape, key: string): boolean => {
+      const p = centroidByLot.get(key);
+      return !!p && p.x >= c.bbox.minX && p.x <= c.bbox.maxX && p.y >= c.bbox.minY && p.y <= c.bbox.maxY && pointInPolygon(p, c.points);
+    };
+    return [...containers].filter(
+      (c) =>
+        (closedPerElement.get(c.elId) ?? 1) === 1 &&
+        removedOnly.some((k) => inside(c, k)) &&
+        ![...importedKeys].some((k) => inside(c, k)),
+    );
+  };
+
+  const buildBackground = (
+    removedKeys: ReadonlySet<string>,
+    importedKeys: ReadonlySet<string> = removedKeys,
+    equipementKeys: ReadonlySet<string> = new Set(),
+  ): BackgroundResult => {
     const clone = root.cloneNode(true) as Element;
     const byId = new Map<string, Element>();
     clone.querySelectorAll('[data-pm]').forEach((el) => byId.set(el.getAttribute('data-pm') ?? '', el));
 
+    // Équipement devenu élément du plan : sa forme reste (rendu d'origine), son nom écrit part
+    // (le Studio et le mobile l'affichent avec une icône). Le nom d'un espace vert reste écrit.
+    for (const eq of equipements) {
+      if (!equipementKeys.has(eq.key) || eq.type === 'ESPACE_VERT') continue;
+      for (const tid of equipementTextIds.get(eq.key) ?? []) byId.get(String(tid))?.remove();
+    }
+
+    // Îlot vidé : sa forme, les textes qu'il contient et son étiquette « Îlot X » toute proche.
+    for (const c of emptiedContainers(removedKeys, importedKeys)) {
+      byId.get(String(c.elId))?.remove();
+      const ilot = containerIlot.get(c);
+      const padX = (c.bbox.maxX - c.bbox.minX) * 0.15;
+      const padY = (c.bbox.maxY - c.bbox.minY) * 0.15;
+      for (const t of ctx.texts) {
+        const p = t.center;
+        const isInside = pointInPolygon(p, c.points);
+        const isOwnLabel =
+          !!ilot && matchIlot(t.content) === ilot &&
+          p.x >= c.bbox.minX - padX && p.x <= c.bbox.maxX + padX && p.y >= c.bbox.minY - padY && p.y <= c.bbox.maxY + padY;
+        if (isInside || isOwnLabel) byId.get(String(t.elId))?.remove();
+      }
+    }
+
     const removedSubs = new Map<number, number>();
-    for (const key of includedKeys) {
+    for (const key of removedKeys) {
       const elId = shapeIdsByLot.get(key);
       if (elId === undefined) continue;
       removedSubs.set(elId, (removedSubs.get(elId) ?? 0) + 1);
@@ -673,6 +834,7 @@ export function parseSvgPlan(svgText: string, options: ParseOptions): SvgPlanPar
     buildBackground,
     analysis: {
       lots,
+      equipements,
       fit,
       warnings,
       stats: {

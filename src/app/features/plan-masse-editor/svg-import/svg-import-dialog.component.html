@@ -66,7 +66,7 @@
                 </g>
               }
             </svg>
-            <p class="mt-1.5 text-[11px] text-gray-500">Cliquez sur une forme pour l'exclure (ce n'est pas un lot) ou la réintégrer.</p>
+            <p class="mt-1.5 text-[11px] text-gray-500">Cliquez sur une forme pour l'exclure ou la réintégrer. Une forme exclue n'apparaîtra pas sur le plan.</p>
           </div>
 
           <!-- Options -->
@@ -88,7 +88,35 @@
                 <button type="button" (click)="setAll(true)">Tout cocher</button>
                 <button type="button" (click)="setAll(false)">Tout décocher</button>
               </div>
+              @if (excludedCount() > 0) {
+                <label class="mt-2 flex items-start gap-2 rounded-lg bg-[#f7f5ef] p-2 text-[11px] text-gray-600">
+                  <input type="checkbox" class="mt-0.5 h-3.5 w-3.5" [checked]="keepExcludedAsDecor()" (change)="keepExcludedAsDecor.set(!keepExcludedAsDecor())" />
+                  <span>
+                    <strong class="text-[#1A2B4C]">Garder les {{ excludedCount() }} forme(s) exclue(s) comme décor</strong><br />
+                    À cocher seulement si ce ne sont pas des lots (école, espace vert détecté par erreur…). Sinon elles sont retirées du plan.
+                  </span>
+                </label>
+              }
             </section>
+
+            @if (equipements().length) {
+              <section class="rounded-xl border border-[#cfe0d3] bg-[#f6faf6] p-3">
+                <h3 class="text-xs font-extrabold text-[#1A2B4C]">Équipements reconnus</h3>
+                <p class="mt-1 text-[11px] text-gray-500">Ajoutés au plan avec leur icône : visibles et touchables sur le mobile, comptés dans les commodités de la cité.</p>
+                <ul class="mt-2 space-y-1">
+                  @for (eq of equipements(); track eq.key) {
+                    <li>
+                      <label class="flex items-center gap-2 text-[11px]">
+                        <input type="checkbox" class="h-3.5 w-3.5" [checked]="includedEquipements().has(eq.key)" (change)="toggleEquipement(eq.key)" />
+                        <span class="font-bold text-[#1A2B4C]">{{ equipementLabel(eq.type) }}</span>
+                        <span class="truncate text-gray-500">{{ eq.nom }}</span>
+                        @if (alreadyOnPlan(eq)) { <span class="ml-auto rounded bg-sky-50 px-1.5 text-[9px] font-bold text-sky-700">déjà sur le plan</span> }
+                      </label>
+                    </li>
+                  }
+                </ul>
+              </section>
+            }
 
             <section class="rounded-xl border border-[#eee9df] p-3">
               <h3 class="text-xs font-extrabold text-[#1A2B4C]">2 · Échelle réelle</h3>
@@ -189,7 +217,7 @@
           @else if (!scale()) { Renseignez l'échelle du plan. }
           @else { Sélectionnez au moins un lot. }
         } @else if (analysis()) {
-          Le plan sera enregistré avec le fond importé ; vous pourrez ensuite modifier chaque lot dans le Studio.
+          Le plan sera enregistré avec le fond importé@if (equipementsToCreate().length) { et {{ equipementsToCreate().length }} équipement(s)} ; vous pourrez ensuite modifier chaque lot dans le Studio.
         }
       </div>
       <div class="flex gap-2">

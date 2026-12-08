@@ -227,6 +227,52 @@ describe('détection des lots', () => {
     expect((withNone.markup.match(/<rect/g) ?? []).length).toBe(6);
   });
 
+  it('retire du fond les lots non importés, et l’îlot devenu vide avec son étiquette', () => {
+    const lots = (x0: number, first: number) =>
+      [0, 1, 2].map((i) => `<rect id="lot-${first + i}" x="${x0 + 5 + i * 30}" y="15" width="28" height="40"/><text x="${x0 + 19 + i * 30}" y="35">${first + i}</text>`).join('');
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 300 120">
+      <rect id="ilot-A" x="0" y="10" width="100" height="50" fill="#eee"/>${lots(0, 1)}
+      <text x="2" y="8">ÎLOT A</text>
+      <rect id="ilot-B" x="150" y="10" width="100" height="50" fill="#eee"/>${lots(150, 4)}
+      <text x="152" y="8">ÎLOT B</text>
+      <path id="route" d="M0 90 H300" stroke="#444"/>
+    </svg>`;
+    const res = parseSvgPlan(svg, OPTS);
+    const all = res.analysis!.lots;
+    const imported = new Set(all.filter((l) => l.numeroIlot === 'A').map((l) => l.key));
+    const bg = res.buildBackground(new Set(all.map((l) => l.key)), imported);
+    expect(bg.markup).not.toContain('lot-4');
+    expect(bg.markup).not.toContain('bg-ilot-B');
+    expect(bg.markup).not.toContain('ÎLOT B');
+    expect(bg.markup).toContain('bg-ilot-A');
+    expect(bg.markup).toContain('ÎLOT A');
+    expect(bg.markup).toContain('bg-route');
+    // Option « garder comme décor » : les formes exclues restent dans le fond.
+    const decor = res.buildBackground(imported, imported);
+    expect(decor.markup).toContain('bg-lot-4');
+    expect(decor.markup).toContain('bg-ilot-B');
+  });
+
+  it('reconnaît les équipements du décor (nom, texte ou couleur verte)', () => {
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 200">
+      ${gridRects(3, 2, (n) => `lot-${n}`)}
+      <rect id="zone-ecole" x="250" y="10" width="60" height="50" fill="#bfd7f2"/>
+      <rect x="250" y="100" width="60" height="50" fill="#f2e2a9"/><text x="280" y="125">MOSQUÉE</text>
+      <rect x="330" y="10" width="60" height="140" fill="#a7d3a0"/>
+      <rect x="330" y="160" width="60" height="30" fill="#cccccc"/>
+    </svg>`;
+    const res = parseSvgPlan(svg, OPTS);
+    const types = res.analysis!.equipements.map((e) => e.type).sort();
+    expect(types).toEqual(['ECOLE', 'ESPACE_VERT', 'MOSQUEE']);
+    expect(res.analysis!.equipements.find((e) => e.type === 'MOSQUEE')!.nom).toBe('Mosquée');
+    // Créés comme éléments : le nom écrit quitte le fond, la forme reste.
+    const keys = new Set(res.analysis!.equipements.map((e) => e.key));
+    const lots = new Set(res.analysis!.lots.map((l) => l.key));
+    const bg = res.buildBackground(lots, lots, keys).markup;
+    expect(bg).not.toContain('MOSQUÉE');
+    expect(bg).toContain('#f2e2a9');
+  });
+
   it('refuse un SVG sans contour fermé', () => {
     const res = parseSvgPlan('<svg xmlns="http://www.w3.org/2000/svg"><path d="M0 0 L10 10"/></svg>', OPTS);
     expect(res.ok).toBe(false);

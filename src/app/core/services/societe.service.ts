@@ -156,7 +156,8 @@ export class SocieteService {
       localisation: p.lieu ?? '',
       latitude: p.latitude ?? null,
       longitude: p.longitude ?? null,
-      statut: p.statut === 'DISPONIBLE' ? 'PUBLIE' : (p.statut === 'COMPLETER' ? 'ARCHIVE' : 'BROUILLON'),
+      statut: p.publie ? 'PUBLIE' : 'BROUILLON',
+      datePublication: p.datePublication ?? null,
       lotsTotal: p.totalLots ?? 0,
       lotsDisponibles: 0, // nombre disponible non fourni par l'API actuelle
       titreFoncierRef: p.numeroTitreMere ?? '',
@@ -197,7 +198,6 @@ export class SocieteService {
     electriciteEdm?: boolean;
     voirieBitumee?: boolean;
     avancement?: number;
-    statut?: string
   }): Observable<BackendApiResponse<ProgrammeFoncierBackend>> {
     const societeId = this.getSocieteId();
     if (!societeId) return throwError(() => new Error('Société promotrice introuvable dans la session.'));
@@ -214,7 +214,8 @@ export class SocieteService {
       longitude: request.longitude ?? null,
       numeroTitreMere: request.titreFoncierRef.trim(),
       superficieTotale: request.superficieTotale,
-      statut: request.statut === 'PUBLIE' ? 'DISPONIBLE' : (request.statut === 'ARCHIVE' ? 'COMPLETER' : 'INDISPONIBLE'),
+      // La publication est gérée à part (changerPublication) : le statut commercial reste « disponible ».
+      statut: 'DISPONIBLE',
       societeId,
       eauSomapep: request.eauSomapep ?? false,
       electriciteEdm: request.electriciteEdm ?? false,
@@ -232,6 +233,20 @@ export class SocieteService {
     );
   }
 
+  /** Publie le programme (visible des acquéreurs) ou le remet en brouillon. */
+  changerPublication(id: number, publie: boolean): Observable<Programme> {
+    return this.http
+      .patch<BackendApiResponse<ProgrammeFoncierBackend>>(
+        `${this.API_BASE}/programmes-fonciers/${id}/publication`,
+        null,
+        { params: { publie } },
+      )
+      .pipe(
+        map((res) => this.mapProgrammeBackend(res.data)),
+        tap((mapped) => this.programmes.update((list) => list.map((item) => (item.id === id ? mapped : item)))),
+      );
+  }
+
   updateProgramme(id: number, request: Partial<Programme>): Observable<BackendApiResponse<ProgrammeFoncierBackend>> {
     const societeId = this.getSocieteId();
     if (!societeId) return throwError(() => new Error('Société promotrice introuvable dans la session.'));
@@ -243,7 +258,8 @@ export class SocieteService {
       longitude: request.longitude ?? null,
       numeroTitreMere: request.titreFoncierRef?.trim(),
       superficieTotale: request.superficieTotale,
-      statut: request.statut === 'PUBLIE' ? 'DISPONIBLE' : (request.statut === 'ARCHIVE' ? 'COMPLETER' : 'INDISPONIBLE'),
+      // La publication est gérée à part (changerPublication) : le statut commercial reste « disponible ».
+      statut: 'DISPONIBLE',
       societeId: societeId,
       eauSomapep: request.eauSomapep,
       electriciteEdm: request.electriciteEdm,

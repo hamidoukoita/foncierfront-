@@ -4,12 +4,14 @@ import {
   ChangeDetectionStrategy,
   Component,
   ElementRef,
+  HostListener,
   OnDestroy,
   OnInit,
   ViewChild,
   computed,
   inject,
   signal,
+  untracked,
 } from '@angular/core';
 import { CommonModule } from '@angular/common';
 import { FormBuilder, ReactiveFormsModule, Validators } from '@angular/forms';
@@ -18,7 +20,7 @@ import { DomSanitizer, SafeHtml } from '@angular/platform-browser';
 import { forkJoin, of } from 'rxjs';
 import { switchMap } from 'rxjs/operators';
 import { SocieteService } from '../../core/services/societe.service';
-import { SvgImportDialogComponent, SvgImportResult } from './svg-import/svg-import-dialog.component';
+import { ORIGINE_IMPORT_STYLE, SvgImportDialogComponent, SvgImportResult } from './svg-import/svg-import-dialog.component';
 import { sanitizeSvgText } from './svg-import/svg-sanitizer';
 import { ToastService } from '../../core/services/toast.service';
 import { Programme, StatutLot } from '../../core/models/societe.models';
@@ -31,6 +33,8 @@ import {
   PlanMasseElementBackend,
 } from '../../core/models/backend.models';
 import { MontantDirective } from '../../shared/directives/montant.directive';
+import { runBounded } from '../../core/utils/bounded-batch';
+import { ProblemePlan, resumerProblemes, verifierPlan } from '../../core/utils/plan-coherence';
 
 export interface GeometryPoint {
   x: number;
@@ -105,15 +109,60 @@ interface PanState {
   startClientY: number;
   startViewBoxX: number;
   startViewBoxY: number;
+  /** Faux tant que le pointeur n'a pas vraiment bougé : un simple clic sur le fond désélectionne. */
+  moved: boolean;
 }
 
+/**
+ * Déplacement en cours. Le décalage est toujours calculé depuis le point de départ (et non
+ * d'un événement à l'autre) : l'accrochage à la grille ne peut donc plus « retenir » la forme
+ * quand la souris avance lentement.
+ */
 interface DragState {
   kind: 'LOT_VERTEX' | 'LOT_BODY' | 'ELEMENT_VERTEX' | 'ELEMENT_BODY';
   id: number;
+  pointerId: number;
   vertexIndex?: number;
-  lastPoint: GeometryPoint;
+  startPoint: GeometryPoint;
+  /** Points de la forme au début du geste (lot ou élément linéaire / surfacique). */
+  originPoints: GeometryPoint[];
+  /** Position d'un élément ponctuel au début du geste. */
+  originPoint?: GeometryPoint;
+  /** Déplacement groupé : forme de départ de chaque lot sélectionné (y compris celui saisi). */
+  group?: Map<number, GeometryPoint[]>;
   changed: boolean;
 }
+
+/** Cadre de sélection tracé avec Maj + glisser sur le fond. */
+interface MarqueeState {
+  pointerId: number;
+  start: GeometryPoint;
+  /** Sélection déjà présente au début du geste (le cadre s'y ajoute). */
+  base: ReadonlySet<number>;
+}
+
+/** Correspondance écran ↔ plan, en tenant compte des bandes vides ajoutées par le SVG pour garder ses proportions. */
+interface ViewportMetrics {
+  /** Pixels écran par unité du plan. */
+  scale: number;
+  /** Position écran (px) du coin haut-gauche de la zone visible. */
+  originX: number;
+  originY: number;
+}
+
+/** Données d'affichage d'un lot, calculées une fois par changement (et non à chaque rendu). */
+interface RenderedLot {
+  lot: StudioLot;
+  points: string;
+  center: GeometryPoint;
+  fill: string;
+  label: string;
+}
+
+const ZOOM_MIN = 1;
+const ZOOM_MAX = 8;
+/** Distance (px écran) en dessous de laquelle un appui reste un clic et non un glisser. */
+const DRAG_THRESHOLD_PX = 3;
 
 interface EditorSnapshot {
   lots: StudioLot[];
@@ -183,6 +232,9 @@ export class PlanMasseEditorComponent implements OnInit, OnDestroy {
     this.sanitizer.bypassSecurityTrustHtml(this.backgroundMarkup()),
   );
   readonly existingLotRefs = computed(() => this.lots().map((l) => ({ id: l.id, numeroLot: l.numeroLot })));
+  readonly existingElementRefs = computed(() =>
+    this.elements().map((e) => ({ type: e.type as string, center: this.getElementCenter(e) })),
+  );
   private snapshotTimer: ReturnType<typeof setTimeout> | null = null;
   readonly zoom = signal(1);
   readonly viewBoxX = signal(0);
@@ -216,6 +268,92 @@ export class PlanMasseEditorComponent implements OnInit, OnDestroy {
   readonly redoStack = signal<EditorSnapshot[]>([]);
   private dragState: DragState | null = null;
   private panState: PanState | null = null;
+  /** Dernier mouvement reçu, appliqué au prochain rafraîchissement d'écran (une fois par image). */
+  private pendingMove: PointerEvent | null = null;
+  private moveFrame: number | null = null;
+  /** Sauvegardes différées des lots déplacés au clavier (une requête après la dernière touche). */
+  private nudgeTimer: ReturnType<typeof setTimeout> | null = null;
+
+  readonly canUndo = computed(() => this.historyStack().length > 0);
+  readonly canRedo = computed(() => this.redoStack().length > 0);
+  /** Taille des poignées et traits constante à l'écran, quel que soit le zoom. */
+  readonly handleRadius = computed(() => 9 / this.zoom());
+  readonly handleStroke = computed(() => 3 / this.zoom());
+
+  readonly renderedLots = computed<RenderedLot[]>(() =>
+    this.lots()
+      .filter((lot) => lot.geometry.length >= 3)
+      .map((lot) => ({
+        lot,
+        points: this.pointsToSvgInternal(lot.geometry),
+        center: this.getLotCenter(lot),
+        fill: this.getLotFillColor(lot),
+        label: lot.numeroLot.replace('Lot N° ', 'L '),
+      })),
+  );
+  readonly selectedLotId = computed(() => this.selectedLot()?.id ?? null);
+
+  // --- Sélection multiple ---
+  /** Lots sélectionnés en plus du lot principal (celui affiché dans la fiche). */
+  readonly extraSelectedIds = signal<ReadonlySet<number>>(new Set());
+  readonly selectedIds = computed<ReadonlySet<number>>(() => {
+    const ids = new Set(this.extraSelectedIds());
+    const primary = this.selectedLot()?.id;
+    if (primary != null) ids.add(primary);
+    return ids;
+  });
+  readonly selectedLotsList = computed(() => {
+    const ids = this.selectedIds();
+    return this.lots().filter((lot) => ids.has(lot.id));
+  });
+  readonly multiSelection = computed(() => this.selectedIds().size > 1);
+  readonly multiSelectionSummary = computed(() => {
+    const lots = this.selectedLotsList();
+    const ilots = [...new Set(lots.map((l) => l.numeroIlot || '—'))];
+    return {
+      count: lots.length,
+      surface: lots.reduce((sum, l) => sum + (l.superficie || 0), 0),
+      ilots: ilots.join(', '),
+      numeros: lots.map((l) => l.numeroLot.replace('Lot N° ', '')).join(', '),
+    };
+  });
+  readonly marqueeRect = signal<{ x: number; y: number; width: number; height: number } | null>(null);
+  private marqueeState: MarqueeState | null = null;
+  /** Vrai pendant un glisser : la barre flottante se masque pour ne pas gêner. */
+  readonly isDragging = signal(false);
+  /** Incrémenté au redimensionnement de la fenêtre pour recalculer la position de la barre flottante. */
+  private readonly layoutTick = signal(0);
+
+  /** Position (dans la zone du plan) de la barre d'outils flottante, au-dessus de la sélection. */
+  readonly floatingToolbar = computed(() => {
+    this.layoutTick();
+    this.zoom();
+    this.viewBoxX();
+    this.viewBoxY();
+    if (this.isDragging() || this.activeTool() !== 'SELECT') return null;
+    const lots = this.selectedLotsList().filter((l) => l.geometry.length >= 3);
+    if (!lots.length) return null;
+    const points = lots.flatMap((l) => l.geometry);
+    const svg = this.planCanvas?.nativeElement;
+    const wrap = svg?.parentElement;
+    const m = this.viewportMetrics();
+    if (!svg || !wrap || !m) return null;
+    const wrapRect = wrap.getBoundingClientRect();
+    const minX = Math.min(...points.map((p) => p.x));
+    const maxX = Math.max(...points.map((p) => p.x));
+    const minY = Math.min(...points.map((p) => p.y));
+    const maxY = Math.max(...points.map((p) => p.y));
+    const left = m.originX - wrapRect.left + ((minX + maxX) / 2 - this.viewBoxX()) * m.scale;
+    const top = m.originY - wrapRect.top + (minY - this.viewBoxY()) * m.scale;
+    const bottom = m.originY - wrapRect.top + (maxY - this.viewBoxY()) * m.scale;
+    // Au-dessus de la sélection, ou en dessous si elle touche le haut du plan.
+    const above = top > 64;
+    return {
+      left: this.clamp(left, 150, wrapRect.width - 150),
+      top: above ? top - 12 : bottom + 12,
+      above,
+    };
+  });
 
   readonly lotForm = this.fb.nonNullable.group({
     numeroLot: ['', [Validators.required, Validators.maxLength(50)]],
@@ -234,6 +372,57 @@ export class PlanMasseEditorComponent implements OnInit, OnDestroy {
     count: [4, [Validators.required, Validators.min(2), Validators.max(30)]],
     spacingMeters: [3, [Validators.required, Validators.min(0.5), Validators.max(50)]],
     direction: ['HORIZONTAL' as LotRowDirection, Validators.required],
+  });
+
+  /** Modification en série de la sélection multiple : un champ vide = inchangé. */
+  readonly bulkForm = this.fb.nonNullable.group({
+    prixM2: [0, [Validators.min(0)]],
+    statut: ['' as '' | LotStatutType],
+    numeroIlot: ['', [Validators.maxLength(50)]],
+  });
+  readonly isBulkSaving = signal(false);
+
+  /**
+   * Contrôles de cohérence en direct. Pendant un glisser, le dernier résultat est gardé :
+   * le contrôle (comparaison de chaque paire de lots) ne tourne pas à chaque image.
+   */
+  private derniersProblemes: ProblemePlan[] = [];
+  readonly problemesPlan = computed<ProblemePlan[]>(() => {
+    if (this.isDragging()) return untracked(() => this.derniersProblemes);
+    const lots = this.lots().map((l) => ({
+      id: l.id,
+      numero: l.numeroLot,
+      ilot: l.numeroIlot,
+      superficie: l.superficie,
+      prix: l.prix,
+      points: l.geometry,
+    }));
+    this.derniersProblemes = verifierPlan(lots, this.pixelsPerMeter());
+    return this.derniersProblemes;
+  });
+  readonly resumeProblemes = computed(() => resumerProblemes(this.problemesPlan()));
+  readonly afficherTousProblemes = signal(false);
+  readonly problemesVisibles = computed(() =>
+    this.afficherTousProblemes() ? this.problemesPlan() : this.problemesPlan().slice(0, 6),
+  );
+
+  /** Sélectionne le ou les lots concernés par un problème. */
+  montrerProbleme(probleme: ProblemePlan): void {
+    this.applySelection(new Set(probleme.lotIds), probleme.lotIds[0]);
+    this.activeTool.set('SELECT');
+  }
+  private readonly bulkValue = signal(this.bulkForm.getRawValue());
+
+  /** Aperçu de la modification en série : lots concernés et nouveau total des prix. */
+  readonly bulkPreview = computed(() => {
+    const v = this.bulkValue();
+    const lots = this.selectedLotsList();
+    const changes = lots.map((lot) => this.bulkTarget(lot, v)).filter((t) => t.changed);
+    return {
+      count: changes.length,
+      total: lots.reduce((sum, lot) => sum + this.bulkTarget(lot, v).prix, 0),
+      hasChanges: changes.length > 0,
+    };
   });
 
   readonly elementForm = this.fb.nonNullable.group({
@@ -429,6 +618,10 @@ export class PlanMasseEditorComponent implements OnInit, OnDestroy {
       (e) => !['ROUTE_GOUDRONNEE', 'ROUTE_NON_GOUDRONNEE', 'ESPACE_VERT'].includes(e.type) && e.visible,
     ),
   );
+
+  constructor() {
+    this.bulkForm.valueChanges.subscribe(() => this.bulkValue.set(this.bulkForm.getRawValue()));
+  }
 
   ngOnInit(): void {
     const id = Number(this.route.snapshot.paramMap.get('id'));
@@ -627,25 +820,58 @@ export class PlanMasseEditorComponent implements OnInit, OnDestroy {
 
   selectLot(lot: StudioLot, event?: Event): void {
     event?.stopPropagation();
-    this.selectedLot.set(lot);
     this.selectedElement.set(null);
-
-    if (this.activeTool() === 'SELECT') return;
-    if (this.activeTool() === 'PLACE_PRESET') {
-      this.toast.info('Lot sélectionné', `${lot.numeroLot} est prêt à recevoir une forme préconçue.`);
+    if (event instanceof MouseEvent && (event.shiftKey || event.ctrlKey || event.metaKey) && this.activeTool() === 'SELECT') {
+      this.toggleInSelection(lot);
+      return;
     }
+    this.extraSelectedIds.set(new Set());
+    this.selectedLot.set(lot);
+
+    if (this.activeTool() === 'PLACE_PRESET') {
+      this.toolHint.set(`${lot.numeroLot} : cliquez dans le plan pour y poser la forme.`);
+    }
+  }
+
+  /** Maj + clic : ajoute le lot à la sélection, ou l'en retire. */
+  private toggleInSelection(lot: StudioLot): void {
+    const ids = new Set(this.selectedIds());
+    if (ids.has(lot.id)) ids.delete(lot.id);
+    else ids.add(lot.id);
+    this.applySelection(ids, ids.has(lot.id) ? lot.id : undefined);
+  }
+
+  /** Remplace la sélection ; le lot principal (fiche) est celui indiqué, sinon le premier. */
+  private applySelection(ids: ReadonlySet<number>, primaryId?: number): void {
+    const lots = this.lots().filter((l) => ids.has(l.id));
+    const primary = lots.find((l) => l.id === primaryId) ?? lots[0] ?? null;
+    this.selectedLot.set(primary);
+    this.extraSelectedIds.set(new Set(lots.filter((l) => l.id !== primary?.id).map((l) => l.id)));
+    this.selectedElement.set(null);
+  }
+
+  /** Sélectionne tous les lots de l'îlot du lot principal. */
+  selectIlot(): void {
+    const lot = this.selectedLot();
+    if (!lot) return;
+    const ilot = lot.numeroIlot || '';
+    const ids = new Set(this.lots().filter((l) => (l.numeroIlot || '') === ilot && l.geometry.length >= 3).map((l) => l.id));
+    this.applySelection(ids, lot.id);
+    this.toolHint.set(`${ids.size} lot(s) de l’îlot ${ilot || '—'} sélectionnés : glissez l’un d’eux pour déplacer tout le groupe.`);
   }
 
   clearSelection(): void {
     this.selectedLot.set(null);
     this.selectedElement.set(null);
+    this.extraSelectedIds.set(new Set());
   }
 
   startPlaceLot(lot: StudioLot): void {
+    this.extraSelectedIds.set(new Set());
     this.selectedLot.set(lot);
     this.selectedElement.set(null);
     this.activeTool.set('PLACE_PRESET');
-    this.toast.info('Lot prêt', `${lot.numeroLot} : choisissez un gabarit puis glissez-le sur le plan, ou utilisez « Rectangle direct ».`);
+    this.toolHint.set(`${lot.numeroLot} : choisissez un gabarit à gauche puis cliquez dans le plan, ou utilisez « Rectangle direct ».`);
   }
 
   placeSelectedLotAsRectangle(): void {
@@ -763,14 +989,10 @@ export class PlanMasseEditorComponent implements OnInit, OnDestroy {
     this.selectedPreset.set(preset.id);
     this.activeTool.set('PLACE_PRESET');
     this.selectedElement.set(null);
-    this.toast.info('Gabarit sélectionné', `${preset.label} est prêt. Glissez-le sur le plan ou cliquez sur la zone où vous voulez placer ${lot.numeroLot}.`);
+    this.toolHint.set(`${preset.label} : cliquez dans le plan à l’endroit où poser ${lot.numeroLot} (Échap pour annuler).`);
   }
 
   private applyPresetToLot(lot: StudioLot, preset: ShapePreset, center: GeometryPoint): void {
-    if (lot.geometry.length >= 3) {
-      this.toast.info('Gabarit remplacé', `${lot.numeroLot} utilise maintenant le modèle ${preset.label}. Ajustez ensuite ses sommets.`);
-    }
-
     this.pushHistory();
     const geometry = this.buildPresetGeometry(lot, preset, center);
     const updated = { ...lot, geometry };
@@ -845,28 +1067,36 @@ export class PlanMasseEditorComponent implements OnInit, OnDestroy {
     }
     this.activeTool.set('DRAW_FREE');
     this.drawingPoints.set([]);
-    this.toast.info('Dessin libre', `Tracez maintenant le contour de ${lot.numeroLot}. Double-cliquez pour terminer.`);
+    this.toolHint.set(`Cliquez chaque coin du contour de ${lot.numeroLot}, puis double-cliquez pour terminer (Échap pour annuler).`);
   }
 
   onCanvasPointerDown(event: PointerEvent): void {
+    if (event.button !== 0 && event.button !== 1) return;
     if (this.dragState || this.panState) return;
     this.cursorPosition.set(this.toCanvasPoint(event));
 
-    if (this.isPanMode()) {
-      const viewX = this.viewBoxX();
-      const viewY = this.viewBoxY();
+    const tool = this.activeTool();
+    // Fond du plan (ni lot, ni élément, ni poignée) : glisser = naviguer, clic simple = désélectionner.
+    const onBackground = !(event.target as Element | null)?.closest?.('.lot-shape, .plan-element, .control-point');
+    if (tool === 'SELECT' && onBackground && event.shiftKey && event.button === 0 && !this.isPanMode()) {
+      event.preventDefault();
+      this.marqueeState = { pointerId: event.pointerId, start: this.toCanvasPoint(event), base: new Set(this.selectedIds()) };
+      this.marqueeRect.set(null);
+      this.capturePointer(event.pointerId);
+      return;
+    }
+    if (this.isPanMode() || event.button === 1 || (tool === 'SELECT' && onBackground)) {
+      event.preventDefault();
       this.panState = {
         pointerId: event.pointerId,
         startClientX: event.clientX,
         startClientY: event.clientY,
-        startViewBoxX: viewX,
-        startViewBoxY: viewY,
+        startViewBoxX: this.viewBoxX(),
+        startViewBoxY: this.viewBoxY(),
+        moved: false,
       };
-      this.planCanvas?.nativeElement.setPointerCapture?.(event.pointerId);
       return;
     }
-
-    const tool = this.activeTool();
 
     if (tool === 'PLACE_PRESET') {
       const presetId = this.selectedPreset();
@@ -885,11 +1115,7 @@ export class PlanMasseEditorComponent implements OnInit, OnDestroy {
       return;
     }
 
-    if (tool === 'SELECT') {
-      const target = event.target as Element | null;
-      if (target?.tagName === 'svg') this.clearSelection();
-      return;
-    }
+    if (tool === 'SELECT') return;
 
     const point = this.toCanvasPoint(event);
 
@@ -940,6 +1166,7 @@ export class PlanMasseEditorComponent implements OnInit, OnDestroy {
     event?.stopPropagation();
     this.selectedElement.set(element);
     this.selectedLot.set(null);
+    this.extraSelectedIds.set(new Set());
     this.activeTool.set('SELECT');
   }
 
@@ -977,30 +1204,52 @@ export class PlanMasseEditorComponent implements OnInit, OnDestroy {
   }
 
   startLotVertexDrag(event: PointerEvent, lot: StudioLot, vertexIndex: number): void {
-    if (this.isPanMode()) return;
+    if (this.isPanMode() || event.button !== 0) return;
     event.stopPropagation();
-    this.pushHistory();
-    this.dragState = {
-      kind: 'LOT_VERTEX',
-      id: lot.id,
-      vertexIndex,
-      lastPoint: this.toCanvasPoint(event),
-      changed: false,
-    };
+    this.beginDrag(event, { kind: 'LOT_VERTEX', id: lot.id, vertexIndex, originPoints: lot.geometry });
   }
 
   startLotBodyDrag(event: PointerEvent, lot: StudioLot): void {
-    if (this.isPanMode()) return;
+    if (this.isPanMode() || event.button !== 0) return;
+    // Pendant un placement ou un tracé, le clic sert à l'outil actif, pas au déplacement.
+    if (this.activeTool() !== 'SELECT') return;
     event.stopPropagation();
-    this.pushHistory();
-    this.selectedLot.set(lot);
+    if (event.shiftKey || event.ctrlKey || event.metaKey) return; // Maj + clic : géré par selectLot
+    const ids = this.selectedIds();
+    let group: Map<number, GeometryPoint[]> | undefined;
+    if (ids.has(lot.id) && ids.size > 1) {
+      // Le lot saisi fait partie d'une sélection multiple : tout le groupe se déplace.
+      group = new Map(this.selectedLotsList().filter((l) => l.geometry.length >= 3).map((l) => [l.id, l.geometry.map((p) => ({ ...p }))]));
+      this.selectedLot.set(lot);
+      this.extraSelectedIds.set(new Set([...ids].filter((id) => id !== lot.id)));
+    } else {
+      this.extraSelectedIds.set(new Set());
+      this.selectedLot.set(lot);
+    }
     this.selectedElement.set(null);
+    this.beginDrag(event, { kind: 'LOT_BODY', id: lot.id, originPoints: lot.geometry, group });
+  }
+
+  private beginDrag(
+    event: PointerEvent,
+    state: Pick<DragState, 'kind' | 'id' | 'vertexIndex' | 'originPoints' | 'originPoint' | 'group'>,
+  ): void {
     this.dragState = {
-      kind: 'LOT_BODY',
-      id: lot.id,
-      lastPoint: this.toCanvasPoint(event),
+      ...state,
+      originPoints: state.originPoints.map((p) => ({ ...p })),
+      pointerId: event.pointerId,
+      startPoint: this.toCanvasPoint(event, false),
       changed: false,
     };
+    // Pas de capture ici : un simple clic ou double-clic doit garder sa cible (coin, bord du lot).
+  }
+
+  private capturePointer(pointerId: number): void {
+    try { this.planCanvas?.nativeElement.setPointerCapture?.(pointerId); } catch { /* pointeur déjà relâché */ }
+  }
+
+  private releasePointer(pointerId: number): void {
+    try { this.planCanvas?.nativeElement.releasePointerCapture?.(pointerId); } catch { /* déjà relâché */ }
   }
 
   addElementVertexAtEdge(event: MouseEvent, element: StudioElement): void {
@@ -1050,139 +1299,331 @@ export class PlanMasseEditorComponent implements OnInit, OnDestroy {
   }
 
   startElementVertexDrag(event: PointerEvent, element: StudioElement, vertexIndex: number): void {
-    if (this.isPanMode()) return;
+    if (this.isPanMode() || event.button !== 0) return;
     event.stopPropagation();
     if (element.geometry.type === 'POINT') return;
-    this.pushHistory();
-    this.dragState = {
-      kind: 'ELEMENT_VERTEX',
-      id: element.id,
-      vertexIndex,
-      lastPoint: this.toCanvasPoint(event),
-      changed: false,
-    };
+    this.beginDrag(event, { kind: 'ELEMENT_VERTEX', id: element.id, vertexIndex, originPoints: element.geometry.points });
   }
 
   startElementBodyDrag(event: PointerEvent, element: StudioElement): void {
-    if (this.isPanMode()) return;
+    if (this.isPanMode() || event.button !== 0) return;
+    if (this.activeTool() !== 'SELECT') return;
     event.stopPropagation();
-    this.pushHistory();
     this.selectedElement.set(element);
     this.selectedLot.set(null);
-    this.dragState = {
+    const geometry = element.geometry;
+    this.beginDrag(event, {
       kind: 'ELEMENT_BODY',
       id: element.id,
-      lastPoint: this.toCanvasPoint(event),
-      changed: false,
-    };
+      originPoints: geometry.type === 'POINT' ? [] : geometry.points,
+      originPoint: geometry.type === 'POINT' ? { x: geometry.x, y: geometry.y } : undefined,
+    });
   }
 
   onCanvasPointerMove(event: PointerEvent): void {
-    const current = this.toCanvasPoint(event);
-    this.cursorPosition.set(current);
+    // Les navigateurs envoient souvent plus d'événements que d'images affichées :
+    // on ne garde que le dernier et on l'applique au prochain rafraîchissement.
+    this.pendingMove = event;
+    if (this.moveFrame !== null) return;
+    this.moveFrame = requestAnimationFrame(() => {
+      this.moveFrame = null;
+      const latest = this.pendingMove;
+      this.pendingMove = null;
+      if (latest) this.applyPointerMove(latest);
+    });
+  }
 
-    if (this.panState && this.panState.pointerId === event.pointerId) {
-      const rect = this.planCanvas?.nativeElement.getBoundingClientRect();
-      if (rect) {
-        const viewWidth = this.getViewBoxWidth();
-        const viewHeight = this.getViewBoxHeight();
-        const dx = (event.clientX - this.panState.startClientX) / rect.width * viewWidth;
-        const dy = (event.clientY - this.panState.startClientY) / rect.height * viewHeight;
-        this.setViewBox(this.panState.startViewBoxX - dx, this.panState.startViewBoxY - dy);
+  private applyPointerMove(event: PointerEvent): void {
+    this.cursorPosition.set(this.toCanvasPoint(event));
+
+    const marquee = this.marqueeState;
+    if (marquee && marquee.pointerId === event.pointerId) {
+      const p = this.toCanvasPoint(event);
+      const rect = {
+        x: Math.min(p.x, marquee.start.x),
+        y: Math.min(p.y, marquee.start.y),
+        width: Math.abs(p.x - marquee.start.x),
+        height: Math.abs(p.y - marquee.start.y),
+      };
+      this.marqueeRect.set(rect);
+      const ids = new Set(marquee.base);
+      for (const r of this.renderedLots()) {
+        const c = r.center;
+        if (c.x >= rect.x && c.x <= rect.x + rect.width && c.y >= rect.y && c.y <= rect.y + rect.height) ids.add(r.lot.id);
       }
+      this.applySelection(ids, this.selectedLot()?.id);
       return;
     }
 
-    if (!this.dragState) return;
-    const dx = current.x - this.dragState.lastPoint.x;
-    const dy = current.y - this.dragState.lastPoint.y;
-
-    if (Math.abs(dx) + Math.abs(dy) < 0.2) return;
-    this.dragState.changed = true;
-
-    if (this.dragState.kind === 'LOT_VERTEX') {
-      const { id, vertexIndex } = this.dragState;
-      const vertex = this.snapToGrid() ? this.snapPoint(current) : current;
-      this.lots.update((items) =>
-        items.map((lot) => {
-          if (lot.id !== id || vertexIndex === undefined) return lot;
-          const geometry = lot.geometry.map((point, index) =>
-            index === vertexIndex ? { x: vertex.x, y: vertex.y } : point,
-          );
-          return { ...lot, geometry };
-        }),
-      );
-      this.refreshSelectedLot(id);
-    }
-
-    if (this.dragState.kind === 'LOT_BODY') {
-      const { id } = this.dragState;
-      this.lots.update((items) =>
-        items.map((lot) => {
-          if (lot.id !== id) return lot;
-          const moved = lot.geometry.map((point) => ({ x: point.x + dx, y: point.y + dy }));
-          return { ...lot, geometry: this.alignLotGeometry(moved, id) };
-        }),
-      );
-      this.keepLotInsideCanvas(id);
-      this.refreshSelectedLot(id);
-    }
-
-    if (this.dragState.kind === 'ELEMENT_VERTEX') {
-      const { id, vertexIndex } = this.dragState;
-      this.elements.update((items) =>
-        items.map((element) => {
-          if (element.id !== id || vertexIndex === undefined || element.geometry.type === 'POINT') return element;
-          const points = element.geometry.points.map((point, index) =>
-            index === vertexIndex ? { x: current.x, y: current.y } : point,
-          );
-          return {
-            ...element,
-            geometry:
-              element.geometry.type === 'POLYGON'
-                ? { type: 'POLYGON', points }
-                : { type: 'LINE', points },
-          };
-        }),
-      );
-      this.refreshSelectedElement(id);
-    }
-
-    if (this.dragState.kind === 'ELEMENT_BODY') {
-      const { id } = this.dragState;
-      this.elements.update((items) =>
-        items.map((element) => ({
-          ...element,
-          geometry:
-            element.id === id ? this.translateGeometry(element.geometry, dx, dy) : element.geometry,
-        })),
-      );
-      this.refreshSelectedElement(id);
-    }
-
-    this.dragState.lastPoint = current;
-  }
-
-  onCanvasPointerUp(event?: PointerEvent): void {
-    if (this.panState) {
-      if (!event || event.pointerId === this.panState.pointerId) {
-        try { this.planCanvas?.nativeElement.releasePointerCapture?.(this.panState.pointerId); } catch {}
-        this.panState = null;
-      }
+    const pan = this.panState;
+    if (pan && pan.pointerId === event.pointerId) {
+      const m = this.viewportMetrics();
+      if (!m) return;
+      const screenDx = event.clientX - pan.startClientX;
+      const screenDy = event.clientY - pan.startClientY;
+      if (!pan.moved && Math.hypot(screenDx, screenDy) < DRAG_THRESHOLD_PX) return;
+      if (!pan.moved) this.capturePointer(pan.pointerId);
+      pan.moved = true;
+      this.setViewBox(pan.startViewBoxX - screenDx / m.scale, pan.startViewBoxY - screenDy / m.scale);
       return;
     }
 
     const drag = this.dragState;
-    this.dragState = null;
-    if (!drag?.changed) return;
+    if (!drag || drag.pointerId !== event.pointerId) return;
+    const current = this.toCanvasPoint(event, false);
+    const dx = current.x - drag.startPoint.x;
+    const dy = current.y - drag.startPoint.y;
 
-    if (drag.kind === 'LOT_VERTEX' || drag.kind === 'LOT_BODY') {
+    if (!drag.changed) {
+      // Seuil exprimé à l'écran : un léger tremblement au clic ne déplace rien.
+      const screenDistance = Math.hypot(dx, dy) * (this.viewportMetrics()?.scale ?? 1);
+      if (screenDistance < DRAG_THRESHOLD_PX) return;
+      drag.changed = true;
+      this.isDragging.set(true);
+      this.pushHistory();
+      // Le geste est un vrai glisser : il continue même si la souris sort du plan.
+      this.capturePointer(drag.pointerId);
+    }
+
+    switch (drag.kind) {
+      case 'LOT_BODY': {
+        if (drag.group && drag.group.size > 1) {
+          // Groupe : un seul décalage (accroché par le coin de l'ensemble) appliqué à tous les lots.
+          const offset = this.snappedOffset([...drag.group.values()].flat(), dx, dy);
+          this.lots.update((items) =>
+            items.map((lot) => {
+              const origin = drag.group?.get(lot.id);
+              return origin ? { ...lot, geometry: this.translatePoints(origin, offset) } : lot;
+            }),
+          );
+          this.refreshSelectedLot(drag.id);
+        } else {
+          const geometry = this.translatePoints(drag.originPoints, this.snappedOffset(drag.originPoints, dx, dy));
+          this.updateLotGeometry(drag.id, geometry);
+        }
+        break;
+      }
+      case 'LOT_VERTEX': {
+        const vertex = this.snapPoint(this.clampToCanvas(current));
+        const geometry = drag.originPoints.map((p, i) => (i === drag.vertexIndex ? vertex : p));
+        this.updateLotGeometry(drag.id, geometry);
+        break;
+      }
+      case 'ELEMENT_VERTEX': {
+        const vertex = this.clampToCanvas(current);
+        const points = drag.originPoints.map((p, i) => (i === drag.vertexIndex ? vertex : p));
+        this.updateElementPoints(drag.id, points);
+        break;
+      }
+      case 'ELEMENT_BODY': {
+        if (drag.originPoint) {
+          const p = this.clampToCanvas({ x: drag.originPoint.x + dx, y: drag.originPoint.y + dy });
+          this.elements.update((items) =>
+            items.map((e) => (e.id === drag.id && e.geometry.type === 'POINT' ? { ...e, geometry: { type: 'POINT', x: p.x, y: p.y } } : e)),
+          );
+          this.refreshSelectedElement(drag.id);
+        } else {
+          this.updateElementPoints(drag.id, this.translatePoints(drag.originPoints, this.insideCanvasOffset(drag.originPoints, dx, dy)));
+        }
+        break;
+      }
+    }
+  }
+
+  onCanvasPointerUp(event?: PointerEvent): void {
+    // Applique le dernier mouvement en attente avant de conclure le geste.
+    if (this.moveFrame !== null) {
+      cancelAnimationFrame(this.moveFrame);
+      this.moveFrame = null;
+      const latest = this.pendingMove;
+      this.pendingMove = null;
+      if (latest) this.applyPointerMove(latest);
+    }
+
+    const marquee = this.marqueeState;
+    if (marquee) {
+      if (event && event.pointerId !== marquee.pointerId) return;
+      this.releasePointer(marquee.pointerId);
+      this.marqueeState = null;
+      this.marqueeRect.set(null);
+      const count = this.selectedIds().size;
+      if (count > 1) this.toolHint.set(`${count} lots sélectionnés : glissez l’un d’eux pour déplacer tout le groupe.`);
+      return;
+    }
+
+    const pan = this.panState;
+    if (pan) {
+      if (event && event.pointerId !== pan.pointerId) return;
+      this.releasePointer(pan.pointerId);
+      this.panState = null;
+      if (!pan.moved && !this.isPanMode() && this.activeTool() === 'SELECT') this.clearSelection();
+      return;
+    }
+
+    const drag = this.dragState;
+    if (!drag || (event && event.pointerId !== drag.pointerId)) return;
+    this.dragState = null;
+    this.isDragging.set(false);
+    this.releasePointer(drag.pointerId);
+    if (!drag.changed) return;
+
+    if (drag.kind === 'LOT_BODY' && drag.group && drag.group.size > 1) {
+      const ids = drag.group;
+      for (const lot of this.lots()) if (ids.has(lot.id)) this.persistLotGeometry(lot);
+    } else if (drag.kind === 'LOT_VERTEX' || drag.kind === 'LOT_BODY') {
       const lot = this.lots().find((item) => item.id === drag.id);
-      if (lot) this.persistLotGeometry(lot, 'Position enregistrée', `${lot.numeroLot} a été sauvegardé automatiquement.`);
+      if (lot) this.persistLotGeometry(lot);
     } else {
       const element = this.elements().find((item) => item.id === drag.id);
       if (element) this.persistElementGeometry(element);
     }
+  }
+
+  /** Décalage d'un lot entier : accroché à la grille par son coin, puis gardé dans le plan. */
+  private snappedOffset(points: GeometryPoint[], dx: number, dy: number): GeometryPoint {
+    let offset = { x: dx, y: dy };
+    if (this.snapToGrid() && points.length) {
+      const anchor = { x: Math.min(...points.map((p) => p.x)), y: Math.min(...points.map((p) => p.y)) };
+      const step = this.snapStep();
+      offset = {
+        x: Math.round((anchor.x + dx) / step) * step - anchor.x,
+        y: Math.round((anchor.y + dy) / step) * step - anchor.y,
+      };
+    }
+    return this.insideCanvasOffset(points, offset.x, offset.y);
+  }
+
+  /** Réduit un décalage pour que la forme reste entièrement dans le plan. */
+  private insideCanvasOffset(points: GeometryPoint[], dx: number, dy: number): GeometryPoint {
+    if (!points.length) return { x: dx, y: dy };
+    const minX = Math.min(...points.map((p) => p.x));
+    const maxX = Math.max(...points.map((p) => p.x));
+    const minY = Math.min(...points.map((p) => p.y));
+    const maxY = Math.max(...points.map((p) => p.y));
+    return {
+      x: this.clamp(dx, -minX, this.canvasWidth - maxX),
+      y: this.clamp(dy, -minY, this.canvasHeight - maxY),
+    };
+  }
+
+  private translatePoints(points: GeometryPoint[], offset: GeometryPoint): GeometryPoint[] {
+    return points.map((p) => ({ x: p.x + offset.x, y: p.y + offset.y }));
+  }
+
+  private clampToCanvas(point: GeometryPoint): GeometryPoint {
+    return { x: this.clamp(point.x, 0, this.canvasWidth), y: this.clamp(point.y, 0, this.canvasHeight) };
+  }
+
+  private updateLotGeometry(id: number, geometry: GeometryPoint[]): void {
+    this.lots.update((items) => items.map((lot) => (lot.id === id ? { ...lot, geometry } : lot)));
+    this.refreshSelectedLot(id);
+  }
+
+  private updateElementPoints(id: number, points: GeometryPoint[]): void {
+    this.elements.update((items) =>
+      items.map((e) => {
+        if (e.id !== id || e.geometry.type === 'POINT') return e;
+        const geometry: StudioGeometry = e.geometry.type === 'POLYGON' ? { type: 'POLYGON', points } : { type: 'LINE', points };
+        return { ...e, geometry };
+      }),
+    );
+    this.refreshSelectedElement(id);
+  }
+
+  /**
+   * Correspondance écran ↔ plan. Le SVG garde ses proportions (preserveAspectRatio « meet ») :
+   * la zone visible est centrée avec des bandes vides, dont il faut tenir compte.
+   */
+  private viewportMetrics(): ViewportMetrics | null {
+    const rect = this.planCanvas?.nativeElement.getBoundingClientRect();
+    if (!rect || !rect.width || !rect.height) return null;
+    const vbW = this.getViewBoxWidth();
+    const vbH = this.getViewBoxHeight();
+    const scale = Math.min(rect.width / vbW, rect.height / vbH);
+    return {
+      scale,
+      originX: rect.left + (rect.width - vbW * scale) / 2,
+      originY: rect.top + (rect.height - vbH * scale) / 2,
+    };
+  }
+
+  @HostListener('window:resize')
+  onWindowResize(): void {
+    this.layoutTick.update((v) => v + 1);
+  }
+
+  // --- Clavier ---------------------------------------------------------------------
+
+  /** Relâchement hors du plan avant que le glisser ait démarré : on termine proprement le geste. */
+  @HostListener('document:pointerup', ['$event'])
+  onDocumentPointerUp(event: PointerEvent): void {
+    if (this.dragState || this.panState) this.onCanvasPointerUp(event);
+  }
+
+  @HostListener('document:keydown', ['$event'])
+  onKeyDown(event: KeyboardEvent): void {
+    const target = event.target as HTMLElement | null;
+    if (target?.closest('input, textarea, select, [contenteditable="true"]')) return;
+    if (this.isCreateLotModalOpen() || this.isEditLotModalOpen() || this.isRowModalOpen() || this.isElementModalOpen() || this.isImportOpen() || this.mediaCible()) return;
+
+    const mod = event.ctrlKey || event.metaKey;
+    const key = event.key.toLowerCase();
+    if (mod && key === 'z' && !event.shiftKey) {
+      event.preventDefault();
+      this.undo();
+      return;
+    }
+    if (mod && (key === 'y' || (key === 'z' && event.shiftKey))) {
+      event.preventDefault();
+      this.redo();
+      return;
+    }
+    if (event.key === 'Escape') {
+      this.cancelCurrentAction();
+      return;
+    }
+    const arrows: Record<string, GeometryPoint> = {
+      ArrowLeft: { x: -1, y: 0 },
+      ArrowRight: { x: 1, y: 0 },
+      ArrowUp: { x: 0, y: -1 },
+      ArrowDown: { x: 0, y: 1 },
+    };
+    const dir = arrows[event.key];
+    if (dir) {
+      if (!this.selectedLotsList().some((l) => l.geometry.length >= 3)) return;
+      event.preventDefault();
+      this.nudgeSelectedLot(dir, event.shiftKey);
+    }
+  }
+
+  /** Échap : abandonne le tracé ou le placement en cours, sinon désélectionne. */
+  cancelCurrentAction(): void {
+    if (this.activeTool() !== 'SELECT' || this.drawingPoints().length) {
+      this.drawingPoints.set([]);
+      this.selectedPreset.set(null);
+      this.activeTool.set('SELECT');
+      this.toolHint.set('');
+      return;
+    }
+    this.clearSelection();
+  }
+
+  /** Flèches : décale la sélection d'un pas de grille (ou d'un demi-mètre en accroche libre) ; Maj = ×5. */
+  private nudgeSelectedLot(dir: GeometryPoint, large: boolean): void {
+    const lots = this.selectedLotsList().filter((l) => l.geometry.length >= 3);
+    if (!lots.length) return;
+    if (!this.nudgeTimer) this.pushHistory();
+    const step = (this.snapToGrid() ? this.snapStep() : this.pixelsPerMeter() * 0.5) * (large ? 5 : 1);
+    const offset = this.insideCanvasOffset(lots.flatMap((l) => l.geometry), dir.x * step, dir.y * step);
+    const ids = new Set(lots.map((l) => l.id));
+    this.lots.update((items) => items.map((l) => (ids.has(l.id) ? { ...l, geometry: this.translatePoints(l.geometry, offset) } : l)));
+    const primary = this.selectedLot();
+    if (primary) this.refreshSelectedLot(primary.id);
+    if (this.nudgeTimer) clearTimeout(this.nudgeTimer);
+    this.nudgeTimer = setTimeout(() => {
+      this.nudgeTimer = null;
+      for (const lot of this.lots()) if (ids.has(lot.id)) this.persistLotGeometry(lot);
+    }, 600);
   }
 
   setPanMode(): void {
@@ -1190,13 +1631,13 @@ export class PlanMasseEditorComponent implements OnInit, OnDestroy {
     if (this.isPanMode()) {
       this.activeTool.set('SELECT');
       this.selectedPreset.set(null);
-      this.toast.info('Navigation du plan', 'Faites glisser le fond du plan pour le déplacer. La molette contrôle le zoom.');
     }
+    this.toolHint.set(this.isPanMode() ? 'Mode navigation : tout glisser déplace la vue (les lots ne bougent pas).' : '');
   }
 
-  zoomIn(): void { this.setZoomAroundCenter(Math.min(2.5, this.zoom() + 0.25)); }
+  zoomIn(): void { this.setZoomAroundCenter(this.zoom() * 1.25); }
 
-  zoomOut(): void { this.setZoomAroundCenter(Math.max(0.5, this.zoom() - 0.25)); }
+  zoomOut(): void { this.setZoomAroundCenter(this.zoom() / 1.25); }
 
   resetView(): void {
     this.zoom.set(1);
@@ -1219,7 +1660,7 @@ export class PlanMasseEditorComponent implements OnInit, OnDestroy {
     const maxY = Math.max(...allPoints.map((point) => point.y));
     const contentW = Math.max(240, maxX - minX + 100);
     const contentH = Math.max(180, maxY - minY + 100);
-    const nextZoom = this.clamp(Math.min(this.canvasWidth / contentW, this.canvasHeight / contentH), 0.5, 2.5);
+    const nextZoom = this.clamp(Math.min(this.canvasWidth / contentW, this.canvasHeight / contentH), ZOOM_MIN, ZOOM_MAX);
 
     this.zoom.set(nextZoom);
     this.setViewBox(minX - 50, minY - 50);
@@ -1227,22 +1668,21 @@ export class PlanMasseEditorComponent implements OnInit, OnDestroy {
 
   onCanvasWheel(event: WheelEvent): void {
     event.preventDefault();
-    const rect = this.planCanvas?.nativeElement.getBoundingClientRect();
-    if (!rect) return;
+    const m = this.viewportMetrics();
+    if (!m) return;
 
     const oldZoom = this.zoom();
-    const nextZoom = this.clamp(oldZoom * (event.deltaY < 0 ? 1.12 : 0.89), 0.5, 2.5);
+    // Pavé tactile : deltaY fin et continu ; molette : crans de ±100. Le zoom suit l'amplitude.
+    const factor = Math.exp(-this.clamp(event.deltaY, -120, 120) * 0.0015);
+    const nextZoom = this.clamp(oldZoom * factor, ZOOM_MIN, ZOOM_MAX);
     if (nextZoom === oldZoom) return;
 
-    const ratioX = (event.clientX - rect.left) / rect.width;
-    const ratioY = (event.clientY - rect.top) / rect.height;
-    const worldX = this.viewBoxX() + ratioX * this.getViewBoxWidth();
-    const worldY = this.viewBoxY() + ratioY * this.getViewBoxHeight();
-    const nextW = this.canvasWidth / nextZoom;
-    const nextH = this.canvasHeight / nextZoom;
-
+    // Le point du plan sous le curseur reste sous le curseur (l'origine écran ne change pas avec le zoom).
+    const worldX = this.viewBoxX() + (event.clientX - m.originX) / m.scale;
+    const worldY = this.viewBoxY() + (event.clientY - m.originY) / m.scale;
+    const nextScale = (m.scale * nextZoom) / oldZoom;
     this.zoom.set(nextZoom);
-    this.setViewBox(worldX - ratioX * nextW, worldY - ratioY * nextH);
+    this.setViewBox(worldX - (event.clientX - m.originX) / nextScale, worldY - (event.clientY - m.originY) / nextScale);
   }
 
   alignSelectedLotToGrid(): void {
@@ -1719,9 +2159,9 @@ export class PlanMasseEditorComponent implements OnInit, OnDestroy {
         planMasseId: element.planMasseId,
       })
       .subscribe({
-        next: (response) => {
+        next: () => {
           this.isSaving.set(false);
-          if (response.data) this.selectedElement.set(this.mapElement(response.data));
+          // La forme locale fait foi : un geste fait pendant l'enregistrement n'est pas écrasé.
           this.saveStatus.set('saved');
           this.isDirty.set(false);
           this.markSaved();
@@ -1735,11 +2175,11 @@ export class PlanMasseEditorComponent implements OnInit, OnDestroy {
       });
   }
 
-  private persistLotGeometry(
-    lot: StudioLot,
-    successTitle = 'Géométrie enregistrée',
-    successMessage = `${lot.numeroLot} a été repositionné.`,
-  ): void {
+  /**
+   * Enregistre la forme d'un lot sans notification : l'état « Enregistré » de l'en-tête suffit.
+   * Les deux libellés restent acceptés pour les appels existants mais ne sont plus affichés.
+   */
+  private persistLotGeometry(lot: StudioLot, _successTitle?: string, _successMessage?: string): void {
     if (lot.geometry.length < 3) {
       this.toast.warning('Contour incomplet', 'La géométrie doit contenir au moins trois sommets.');
       return;
@@ -1754,14 +2194,14 @@ export class PlanMasseEditorComponent implements OnInit, OnDestroy {
       next: (response) => {
         this.isSaving.set(false);
         if (response.data) {
+          // Données métier du serveur, mais forme locale conservée (le lot a pu rebouger entre-temps).
           const mapped = this.mapBackendLot(response.data);
-          this.lots.update((items) => items.map((item) => (item.id === mapped.id ? mapped : item)));
-          this.selectedLot.set(mapped);
+          this.lots.update((items) => items.map((item) => (item.id === mapped.id ? { ...mapped, geometry: item.geometry } : item)));
+          if (this.selectedLot()?.id === mapped.id) this.refreshSelectedLot(mapped.id);
         }
         this.saveStatus.set('saved');
         this.isDirty.set(false);
         this.markSaved();
-        this.toast.success(successTitle, successMessage);
         this.syncPlanSnapshot();
       },
       error: (error) => {
@@ -1770,6 +2210,75 @@ export class PlanMasseEditorComponent implements OnInit, OnDestroy {
         this.toast.error('Géométrie non enregistrée', this.apiErrorMessage(error, 'La forme du lot n’a pas pu être enregistrée.'));
       },
     });
+  }
+
+  /** Valeurs d'un lot après la modification en série (prix arrondi au millier de FCFA). */
+  private bulkTarget(lot: StudioLot, v: ReturnType<typeof this.bulkForm.getRawValue>) {
+    const prix = v.prixM2 > 0 ? Math.max(1000, Math.round((lot.superficie * v.prixM2) / 1000) * 1000) : lot.prix;
+    const statut = v.statut || lot.statut;
+    const numeroIlot = v.numeroIlot.trim() || lot.numeroIlot;
+    return { prix, statut, numeroIlot, changed: prix !== lot.prix || statut !== lot.statut || numeroIlot !== lot.numeroIlot };
+  }
+
+  applyBulkEdit(): void {
+    const v = this.bulkForm.getRawValue();
+    const targets = this.selectedLotsList()
+      .map((lot) => ({ lot, t: this.bulkTarget(lot, v) }))
+      .filter((x) => x.t.changed);
+    if (!targets.length || this.isBulkSaving()) return;
+    const statutChange = v.statut ? ` et passer leur statut à « ${this.statusLabel(v.statut)} »` : '';
+    if (!window.confirm(`Modifier ${targets.length} lot(s)${statutChange} ? Cette action s’applique immédiatement.`)) return;
+
+    this.isBulkSaving.set(true);
+    const tasks = targets.map(({ lot, t }) => () =>
+      this.societeService.updateLotProgramme(lot.id, {
+        ...this.lotRequest(lot),
+        prix: t.prix,
+        statut: this.toBackendStatus(t.statut),
+        numeroIlot: t.numeroIlot,
+      }),
+    );
+    runBounded(tasks, 5).subscribe((outcomes) => {
+      this.isBulkSaving.set(false);
+      const updated = new Map<number, StudioLot>();
+      let firstError: string | undefined;
+      outcomes.forEach((o) => {
+        if (o.ok && o.value.data) {
+          const mapped = this.mapBackendLot(o.value.data);
+          updated.set(mapped.id, mapped);
+        } else if (!o.ok) {
+          firstError ??= this.apiErrorMessage(o.error, 'Erreur inconnue.');
+        }
+      });
+      this.lots.update((items) => items.map((l) => (updated.has(l.id) ? { ...updated.get(l.id)!, geometry: l.geometry } : l)));
+      const primary = this.selectedLot();
+      if (primary) this.refreshSelectedLot(primary.id);
+      const failed = outcomes.length - updated.size;
+      if (failed) {
+        this.toast.warning('Modification partielle', `${updated.size} lot(s) modifié(s), ${failed} échec(s) : ${firstError}`);
+      } else {
+        this.toast.success('Lots modifiés', `${updated.size} lot(s) mis à jour.`);
+        this.bulkForm.reset({ prixM2: 0, statut: '', numeroIlot: '' });
+      }
+      this.syncPlanSnapshot();
+    });
+  }
+
+  /** Requête complète d'un lot (les commodités, absentes, restent inchangées côté serveur). */
+  private lotRequest(lot: StudioLot): LotProgrammeRequestBackend {
+    return {
+      numeroLot: this.stripLotPrefix(lot.numeroLot),
+      numeroIlot: lot.numeroIlot,
+      numeroIlotLotissement: lot.numeroIlotLotissement,
+      reference: lot.reference || undefined,
+      superficie: lot.superficie,
+      prix: lot.prix,
+      facade: lot.facade,
+      profondeur: lot.profondeur,
+      statut: this.toBackendStatus(lot.statut),
+      programmeId: this.programme()?.id as number,
+      geometryJson: lot.geometry.length >= 3 ? JSON.stringify({ type: 'POLYGON', points: lot.geometry }) : undefined,
+    };
   }
 
   private persistLot(lot: StudioLot, successTitle: string, successMessage: string): void {
@@ -1925,6 +2434,13 @@ export class PlanMasseEditorComponent implements OnInit, OnDestroy {
   }
 
   ngOnDestroy(): void {
+    if (this.moveFrame !== null) cancelAnimationFrame(this.moveFrame);
+    if (this.nudgeTimer) {
+      clearTimeout(this.nudgeTimer);
+      this.nudgeTimer = null;
+      const lot = this.selectedLot();
+      if (lot && lot.geometry.length >= 3) this.persistLotGeometry(lot);
+    }
     if (this.snapshotTimer) this.flushSnapshot(false);
   }
 
@@ -1954,7 +2470,14 @@ export class PlanMasseEditorComponent implements OnInit, OnDestroy {
       next: (lots) => {
         this.lots.set(lots.map((lot) => this.mapLot(lot)));
         this.flushSnapshot(true);
-        const detail = `${result.created} lot(s) créé(s), ${result.updated} mis à jour.`;
+        const plan = this.planMasse();
+        if (plan && result.elementsCreated > 0) {
+          this.societeService.getPlanMasseElements(plan.id).subscribe((elements) =>
+            this.elements.set(elements.map((element) => this.mapElement(element))),
+          );
+        }
+        const equip = result.elementsCreated > 0 ? ` ${result.elementsCreated} équipement(s) ajouté(s).` : '';
+        const detail = `${result.created} lot(s) créé(s), ${result.updated} mis à jour.${equip}`;
         if (result.failed > 0) {
           this.toast.warning('Import partiel', `${detail} ${result.failed} échec(s) : ${result.firstError ?? 'erreur inconnue'}`);
         } else {
@@ -2097,12 +2620,26 @@ export class PlanMasseEditorComponent implements OnInit, OnDestroy {
   }
 
   private restore(snapshot: EditorSnapshot): void {
-    this.isDirty.set(true);
+    const beforeLots = new Map(this.lots().map((l) => [l.id, JSON.stringify(l.geometry)]));
+    const beforeElements = new Map(this.elements().map((e) => [e.id, JSON.stringify(e.geometry)]));
     this.saveStatus.set('idle');
     this.lots.set(snapshot.lots);
     this.elements.set(snapshot.elements);
-    this.selectedLot.set(null);
-    this.selectedElement.set(null);
+    const selectedLotId = this.selectedLot()?.id;
+    const selectedElementId = this.selectedElement()?.id;
+    this.selectedLot.set(snapshot.lots.find((l) => l.id === selectedLotId) ?? null);
+    const known = new Set(snapshot.lots.map((l) => l.id));
+    this.extraSelectedIds.update((ids) => new Set([...ids].filter((id) => known.has(id))));
+    this.selectedElement.set(snapshot.elements.find((e) => e.id === selectedElementId) ?? null);
+    // Annuler doit aussi annuler côté serveur : chaque forme qui a changé est renvoyée.
+    for (const lot of snapshot.lots) {
+      if (lot.geometry.length >= 3 && beforeLots.get(lot.id) !== JSON.stringify(lot.geometry)) this.persistLotGeometry(lot);
+    }
+    for (const element of snapshot.elements) {
+      if (beforeElements.has(element.id) && beforeElements.get(element.id) !== JSON.stringify(element.geometry)) {
+        this.persistElementGeometry(element);
+      }
+    }
   }
 
   getLotFillColor(lot: StudioLot): string {
@@ -2139,6 +2676,11 @@ export class PlanMasseEditorComponent implements OnInit, OnDestroy {
       x: lot.geometry.reduce((sum, point) => sum + point.x, 0) / lot.geometry.length,
       y: lot.geometry.reduce((sum, point) => sum + point.y, 0) / lot.geometry.length,
     };
+  }
+
+  /** Élément créé par l'import SVG : son dessin est déjà dans le fond du plan. */
+  isImportedElement(element: StudioElement): boolean {
+    return element.styleJson === ORIGINE_IMPORT_STYLE;
   }
 
   getElementIcon(element: StudioElement): string {
@@ -2302,23 +2844,6 @@ export class PlanMasseEditorComponent implements OnInit, OnDestroy {
     this.selectedElement.set(this.elements().find((element) => element.id === id) ?? null);
   }
 
-  private keepLotInsideCanvas(id: number): void {
-    this.lots.update((items) =>
-      items.map((lot) => {
-        if (lot.id !== id || lot.geometry.length < 3) return lot;
-        const minX = Math.min(...lot.geometry.map((point) => point.x));
-        const maxX = Math.max(...lot.geometry.map((point) => point.x));
-        const minY = Math.min(...lot.geometry.map((point) => point.y));
-        const maxY = Math.max(...lot.geometry.map((point) => point.y));
-        const dx = minX < 8 ? 8 - minX : maxX > this.canvasWidth - 8 ? this.canvasWidth - 8 - maxX : 0;
-        const dy = minY < 8 ? 8 - minY : maxY > this.canvasHeight - 8 ? this.canvasHeight - 8 - maxY : 0;
-        return dx === 0 && dy === 0
-          ? lot
-          : { ...lot, geometry: lot.geometry.map((point) => ({ x: point.x + dx, y: point.y + dy })) };
-      }),
-    );
-  }
-
   private translateGeometry(geometry: StudioGeometry, dx: number, dy: number): StudioGeometry {
     if (geometry.type === 'POINT') return { ...geometry, x: geometry.x + dx, y: geometry.y + dy };
     return { ...geometry, points: geometry.points.map((point) => ({ x: point.x + dx, y: point.y + dy })) };
@@ -2399,14 +2924,12 @@ export class PlanMasseEditorComponent implements OnInit, OnDestroy {
     return this.snapPoint(this.toCanvasPoint(event));
   }
 
-  private toCanvasPoint(event: PointerEvent | MouseEvent | DragEvent): GeometryPoint {
-    const svg = this.planCanvas?.nativeElement;
-    if (!svg) return { x: this.canvasWidth / 2, y: this.canvasHeight / 2 };
-    const rect = svg.getBoundingClientRect();
-    const ratioX = (event.clientX - rect.left) / rect.width;
-    const ratioY = (event.clientY - rect.top) / rect.height;
-    const x = this.viewBoxX() + ratioX * this.getViewBoxWidth();
-    const y = this.viewBoxY() + ratioY * this.getViewBoxHeight();
+  private toCanvasPoint(event: PointerEvent | MouseEvent | DragEvent, clampToCanvas = true): GeometryPoint {
+    const m = this.viewportMetrics();
+    if (!m) return { x: this.canvasWidth / 2, y: this.canvasHeight / 2 };
+    const x = this.viewBoxX() + (event.clientX - m.originX) / m.scale;
+    const y = this.viewBoxY() + (event.clientY - m.originY) / m.scale;
+    if (!clampToCanvas) return { x, y };
     return {
       x: this.clamp(x, 0, this.canvasWidth),
       y: this.clamp(y, 0, this.canvasHeight),
@@ -2416,7 +2939,7 @@ export class PlanMasseEditorComponent implements OnInit, OnDestroy {
   private setZoomAroundCenter(nextZoom: number): void {
     const currentCenterX = this.viewBoxX() + this.getViewBoxWidth() / 2;
     const currentCenterY = this.viewBoxY() + this.getViewBoxHeight() / 2;
-    this.zoom.set(this.clamp(nextZoom, 0.5, 2.5));
+    this.zoom.set(this.clamp(nextZoom, ZOOM_MIN, ZOOM_MAX));
     this.setViewBox(currentCenterX - this.getViewBoxWidth() / 2, currentCenterY - this.getViewBoxHeight() / 2);
   }
 
